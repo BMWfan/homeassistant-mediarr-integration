@@ -13,7 +13,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   report:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.actor == 'BMWfan')) && github.ref == 'refs/heads/main' && '["self-hosted","Linux","X64","vps","rootless"]' || '["ubuntu-24.04"]') }}
     timeout-minutes: 15
     steps:
       - name: Harden runner
@@ -22,7 +22,7 @@ jobs:
           egress-policy: audit
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Shared report-only monitor (reviewed immutable source)
-        uses: BMWfan/Home-Assistant-Mail-And-Packages/.github/actions/maintenance-monitor@f03379ec5214089b3d7685764a1ede4fab4dee34
+        uses: BMWfan/Home-Assistant-Mail-And-Packages/.github/actions/maintenance-monitor@e5f3a05d73d1539a1050d3fe21e854d28d4023c1
         with:
           config: .github/maintenance-monitor.yml
           token: ${{ github.token }}
