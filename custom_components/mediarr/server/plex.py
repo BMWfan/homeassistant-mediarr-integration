@@ -346,6 +346,12 @@ class PlexMediarrSensor(TMDBMediaSensor):
             is_episode = item.get('type') == 'episode'
             item_id = item.get('ratingKey', '')  # Use Plex rating key as unique ID
             
+            # Episode keys identify a single episode, never its series.
+            key = item.get('grandparentRatingKey', '') if is_episode else item_id
+            identity = {}
+            if item.get('type') in ('movie', 'episode') and re.fullmatch(r'[1-9][0-9]{0,18}', key):
+                identity = {'plex_id': key, 'media_type': 'tv' if is_episode else 'movie'}
+
             # Keep track of item IDs for cache cleaning
             if item_id:
                 self._current_item_ids.add(item_id)
@@ -391,6 +397,7 @@ class PlexMediarrSensor(TMDBMediaSensor):
                             _LOGGER.error("Error getting TMDB images for %s: %s", show_title, err)
 
                 return {
+                    **identity,
                     'title': str(show_title)[:100],
                     'episode': str(item.get('title', ''))[:100],
                     'release': self._format_date(item.get('originallyAvailableAt', '')),
@@ -446,6 +453,7 @@ class PlexMediarrSensor(TMDBMediaSensor):
                     summary = summary[:97] + '...'
 
                 return {
+                    **identity,
                     'title': title[:100],
                     'episode': summary,
                     'release': self._format_date(item.get('originallyAvailableAt', '')),
@@ -479,7 +487,7 @@ class PlexMediarrSensor(TMDBMediaSensor):
                             processed_item = await self._process_item(item)
                             if processed_item:
                                 if processed_item.get('number', '').startswith('S'):
-                                    show_title = processed_item['title']
+                                    show_title = ('plex', processed_item['plex_id']) if 'plex_id' in processed_item else ('title', processed_item['title'])
                                     if show_title not in show_episodes:
                                         show_episodes[show_title] = {
                                             **processed_item,
