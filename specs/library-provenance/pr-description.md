@@ -1,6 +1,6 @@
 Seerr sensor rows currently expose request.status through the ambiguous legacy status field. Add request_status and media_status independently so consumers can distinguish failed/completed requests from actual media availability. Preserve all existing fields, IDs, dates and request services; missing media status is null. No request state creates file/ownership evidence.
 
-Companion to [BMWfan/mediarr-card #44](https://github.com/BMWfan/mediarr-card/issues/44). SDD-Light M specification, compatibility contract and actual evidence: [specs/library-provenance](https://github.com/BMWfan/mediarr_sensor/tree/fix/44-seerr-status-contract/specs/library-provenance).
+Companion to [BMWfan/mediarr-card #44](https://github.com/BMWfan/mediarr-card/issues/44). Specification, compatibility contract and actual evidence: [specs/library-provenance](https://github.com/BMWfan/mediarr_sensor/tree/fix/44-seerr-status-contract/specs/library-provenance).
 
 Paired consumer: [BMWfan/mediarr-card fix/44-seerr-request-status](https://github.com/BMWfan/mediarr-card/tree/fix/44-seerr-request-status), source 41de88e. Old cards still require their own classification correction; there is no new released minimum version yet.
 

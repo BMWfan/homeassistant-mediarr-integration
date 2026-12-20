@@ -1,4 +1,4 @@
-# Library provenance — Issue #44 (SDD-Light M)
+# Library provenance — Issue #44
 
 ## Problem and scope
 Card Issue #44 and its SPEC-046 pilot handoff distinguish request state from media availability. Scope here: additive producer status contract. Paired repository changes stay in separate branches/Draft PRs. No production access, paid model/API calls, merge, release, CI/release workflow changes, import-date invention or fix claim for the unobserved live Plex report (#41).
