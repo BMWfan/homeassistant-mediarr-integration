@@ -115,6 +115,7 @@ class Artwork:
         self.generation = 0
         self.foreground = 0
         self.last_request = 0
+        self.diagnostic = None
         self.worker = None
         self.warm_plan = None
         self.banners = asyncio.Semaphore(2)
@@ -136,6 +137,7 @@ class Artwork:
 
     async def load(self, key, get, *, background=False):
         if not background:
+            self.interrupt_diagnostic()
             self.generation += 1
             self.foreground += 1
         try:
@@ -282,7 +284,12 @@ class Artwork:
             self.worker = self.hass.async_create_background_task(
                 self.warm(jobs, transport, current), "mediarr-artwork")
 
+    def interrupt_diagnostic(self):
+        if self.diagnostic and not self.diagnostic.done():
+            self.diagnostic.cancel()
+
     def stop(self):
+        self.interrupt_diagnostic()
         if self.worker and not self.worker.done():
             self.worker.cancel()
         self.warm_plan = None
