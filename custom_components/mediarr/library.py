@@ -19,6 +19,7 @@ from homeassistant.components.http import HomeAssistantView, KEY_HASS
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .artwork import Artwork
 from .media_details import DOMAIN, MediaDetailsError, public_details, ws_schema
 from .server.plex import _resolve_connection_config
 from .snapshot_cache import SnapshotCache, source_scope, MAX_STALE_SECONDS
@@ -511,43 +512,29 @@ class LibraryImageView(HomeAssistantView):
         version = request.query.get("v", "")
         version = version if re.fullmatch(r"[0-9a-f]{16}", version) else ""
         key = (source_scope([source]), rating_key, image_type, version)
-        cached = client.image_cache.get(key)
         ttl = 24 * 3600 if version else 300
-        def image_response(body, content_type, etag):
-            headers = {"Cache-Control": f"private, max-age={ttl}", "ETag": etag, "Vary": "Authorization, Cookie"}
-            if request.headers.get("If-None-Match") == etag:
-                return web.Response(status=304, headers=headers)
-            return web.Response(body=body, content_type=content_type, headers=headers)
-        if cached and time.monotonic()-cached[0] < ttl:
-            client.image_cache.move_to_end(key)
-            return image_response(cached[1], cached[2], cached[3])
-        try:
-            async with async_get_clientsession(hass).get(
-                source["url"] + f"/library/metadata/{rating_key}/{image_type}",
+        if not hasattr(client, "artwork"):
+            client.artwork = Artwork(hass, client.image_cache)
+
+        def get_image(route, **kwargs):
+            return async_get_clientsession(hass).get(
+                source["url"] + route,
                 headers={"X-Plex-Token": source["token"]},
                 allow_redirects=False,
-                ssl=None if source.get("verify_ssl", True) else False,
+                ssl=source.get("verify_ssl", True),
                 timeout=aiohttp.ClientTimeout(total=12),
-            ) as response:
-                if response.status != 200 or not response.content_type.startswith(
-                    "image/"
-                ):
-                    raise web.HTTPNotFound(headers={"Cache-Control": "no-store"})
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > 5 * 1024 * 1024:
-                        raise web.HTTPRequestEntityTooLarge(
-                            max_size=5 * 1024 * 1024, actual_size=len(body)
-                        )
-                body = bytes(body)
-                etag = '"' + hashlib.sha256(body).hexdigest() + '"'
-                client.image_cache[key] = (time.monotonic(), body, response.content_type, etag)
-                while len(client.image_cache) > 256 or sum(len(row[1]) for row in client.image_cache.values()) > 32 * 1024 * 1024:
-                    client.image_cache.popitem(last=False)
-                return image_response(body, response.content_type, etag)
-        except (aiohttp.ClientError, TimeoutError):
-            raise web.HTTPBadGateway(headers={"Cache-Control": "no-store"}) from None
+                **kwargs,
+            )
+
+        start = time.monotonic()
+        (body, mime, etag), origin = await client.artwork.load(key, get_image)
+        elapsed = (time.monotonic() - start) * 1000
+        headers = {"Cache-Control": f"private, max-age={ttl}", "ETag": etag,
+                   "Vary": "Authorization, Cookie",
+                   "Server-Timing": f"mediarr_{origin};dur={elapsed:.1f}"}
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(status=304, headers=headers)
+        return web.Response(body=body, content_type=mime, headers=headers)
 
 
 @websocket_api.websocket_command(
