@@ -213,6 +213,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return True
 
     domain_data.get("entries", {}).pop(entry.entry_id, None)
+    if artwork := getattr(domain_data.get("library_client"), "artwork", None):
+        artwork.stop()
 
     if (
         not _any_entry_uses(domain_data, "seer")

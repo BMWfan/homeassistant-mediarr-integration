@@ -177,6 +177,19 @@ def queue_state(records):
     return result
 
 
+def image_transport(hass, source):
+    def get_image(route, **kwargs):
+        return async_get_clientsession(hass).get(
+            source["url"] + route,
+            headers={"X-Plex-Token": source["token"]},
+            allow_redirects=False,
+            ssl=source.get("verify_ssl", True),
+            timeout=aiohttp.ClientTimeout(total=12),
+            **kwargs,
+        )
+    return get_image
+
+
 class LibraryClient:
     def __init__(self, hass):
         self.hass = hass
@@ -185,6 +198,8 @@ class LibraryClient:
         self.cached = None
         self.cached_at = 0
         self.image_urls = {}
+        self.image_cache = OrderedDict()
+        self.artwork = Artwork(hass, self.image_cache)
 
     async def get(self, source, path, **params):
         if not hasattr(self, "_http_cache"):
@@ -287,7 +302,14 @@ class LibraryClient:
     async def _fetch_snapshot(self, sources, previous=None, force=False):
         token = _FORCE_LIBRARY_HTTP.set(force)
         try:
-            return await self._collect_snapshot(sources, previous, force)
+            result = await self._collect_snapshot(sources, previous, force)
+            if result["complete"] and hasattr(self, "artwork"):
+                self.artwork.schedule(
+                    sources, result["groups"]["plex"], source_scope,
+                    lambda source: image_transport(self.hass, source),
+                    lambda: configured_sources(self.hass) == sources,
+                )
+            return result
         finally:
             _FORCE_LIBRARY_HTTP.reset(token)
 
@@ -516,18 +538,8 @@ class LibraryImageView(HomeAssistantView):
         if not hasattr(client, "artwork"):
             client.artwork = Artwork(hass, client.image_cache)
 
-        def get_image(route, **kwargs):
-            return async_get_clientsession(hass).get(
-                source["url"] + route,
-                headers={"X-Plex-Token": source["token"]},
-                allow_redirects=False,
-                ssl=source.get("verify_ssl", True),
-                timeout=aiohttp.ClientTimeout(total=12),
-                **kwargs,
-            )
-
         start = time.monotonic()
-        (body, mime, etag), origin = await client.artwork.load(key, get_image)
+        (body, mime, etag), origin = await client.artwork.load(key, image_transport(hass, source))
         elapsed = (time.monotonic() - start) * 1000
         headers = {"Cache-Control": f"private, max-age={ttl}", "ETag": etag,
                    "Vary": "Authorization, Cookie",
@@ -561,6 +573,19 @@ async def websocket_library(hass, connection, msg):
     client = hass.data[DOMAIN]["library_client"]
     try:
         snapshot = await client.snapshot(msg.get("refresh", False), msg.get("snapshot_id"))
+        if (page == 1 and getattr(connection.user, "is_admin", False)
+                and hasattr(client, "artwork")):
+            artwork = client.artwork
+            sources = configured_sources(hass)
+            snapshot = {**snapshot, "cache": {**snapshot["cache"], "artwork": {
+                "limit": artwork.slots.limit,
+                "measurements": [
+                    {"source": index, "kind": kind, **profile.summary()}
+                    for index, source in enumerate(sources)
+                    for kind in ("thumb", "art")
+                    if (profile := artwork.profiles.get((source_scope([source]), kind)))
+                ],
+            }}}
         if page == 1 and msg.get("since_revision") == snapshot["revision"]:
             connection.send_result(msg["id"], {"unchanged": True, "groups": {}, "page": 1, "total_pages": 1,
                 "complete": snapshot["complete"], "errors": snapshot["errors"], "revision": snapshot["revision"], "cache": snapshot["cache"]})

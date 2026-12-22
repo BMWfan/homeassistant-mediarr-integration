@@ -7,6 +7,7 @@ from contextlib import closing
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 import sqlite3
 import time
@@ -14,11 +15,11 @@ import time
 import aiohttp
 from aiohttp import web
 
+from .artwork_policy import Capacity, Comparison, MAX_IMAGE, SIZES, resize
+
 _LOGGER = logging.getLogger(__name__)
-MAX_IMAGE = 5 * 1024 * 1024
 DISK_BYTES = 128 * 1024 * 1024
 DAY = 86400
-SIZES = {"thumb": (360, 540), "art": (1280, 720)}
 TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"}
 ERRORS = {404: web.HTTPNotFound, 502: web.HTTPBadGateway}
 
@@ -77,35 +78,45 @@ def _disk(directory, key, value=None):
                    "WHERE bytes>? OR pos>4096)", (DISK_BYTES,))
 
 
-async def _fetch(get, key):
+async def _fetch(get, key, mode):
     _, number, kind, revision = key
     path = f"/library/metadata/{number}/{kind}"
     width, height = SIZES[kind]
     params = {"url": path + (f"?v={revision}" if revision else ""), "width": width, "height": height,
               "minSize": 0, "upscale": 0}
-    for route, query in (("/photo/:/transcode", params), (path, None)):
-        async with get(route, params=query) as response:
-            if query and response.status in (400, 404, 405, 415, 501):
-                continue  # Older Plex without photo transcoding.
-            if response.status == 413 or (response.status == 200 and (response.content_length or 0) > MAX_IMAGE):
+    route, query = (path, None) if mode == "original" else ("/photo/:/transcode", params)
+    async with get(route, params=query) as response:
+        if query and response.status in (400, 404, 405, 415, 501):
+            raise Unsupported()
+        if response.status == 413 or (response.status == 200 and (response.content_length or 0) > MAX_IMAGE):
+            raise _error(413)
+        if response.status != 200 or response.content_type not in TYPES:
+            raise _error(404 if response.status < 500 else 502)
+        body = bytearray()
+        async for chunk in response.content.iter_chunked(65536):
+            if len(body) + len(chunk) > MAX_IMAGE:
                 raise _error(413)
-            if response.status != 200 or response.content_type not in TYPES:
-                raise _error(404 if response.status < 500 else 502)
-            body = bytearray()
-            async for chunk in response.content.iter_chunked(65536):
-                if len(body) + len(chunk) > MAX_IMAGE:
-                    raise _error(413)
-                body.extend(chunk)
-            if not _matches(body, response.content_type):
-                raise _error(404)
-            return bytes(body), response.content_type
+            body.extend(chunk)
+        if not _matches(body, response.content_type):
+            raise _error(404)
+        return bytes(body), response.content_type
+
+
+class Unsupported(Exception):
+    """Plex does not provide this rendition."""
 
 
 class Artwork:
     def __init__(self, hass, cache):
         self.hass = hass
         self.cache = cache
-        self.slots = asyncio.Semaphore(4)
+        self.slots = Capacity()
+        self.profiles = {}
+        self.generation = 0
+        self.foreground = 0
+        self.last_request = 0
+        self.worker = None
+        self.warm_plan = None
         self.banners = asyncio.Semaphore(2)
         self.locks = {}
         self.failed = OrderedDict()
@@ -123,7 +134,18 @@ class Artwork:
                 _LOGGER.debug("Artwork disk cache unavailable")
                 return None
 
-    async def load(self, key, get):
+    async def load(self, key, get, *, background=False):
+        if not background:
+            self.generation += 1
+            self.foreground += 1
+        try:
+            return await self._load(key, get, background)
+        finally:
+            if not background:
+                self.foreground -= 1
+                self.last_request = time.monotonic()
+
+    async def _load(self, key, get, background):
         # Waiters recheck both caches and failures. A cancelled leader releases
         # its slot and the next waiter may safely retry.
         state = self.locks.setdefault(key, [asyncio.Lock(), 0])
@@ -142,16 +164,20 @@ class Artwork:
                 value = await self.disk(key)
                 origin = "disk"
                 if not value:
+                    if background and not self.idle():
+                        return None, "deferred"
                     origin = "plex"
                     try:
                         async with asyncio.timeout(25):
                             if key[2] == "art":
                                 async with self.banners:
-                                    value = await self.fetch(get, key, start)
+                                    value = await self.fetch(get, key, start, background)
                             else:
-                                value = await self.fetch(get, key, start)
+                                value = await self.fetch(get, key, start, background)
                     except (aiohttp.ClientError, TimeoutError, web.HTTPException) as exc:
                         status = exc.status if isinstance(exc, web.HTTPException) else 502
+                        if background:
+                            raise _error(status) from None
                         delay = {413: 300, 404: 60, 502: 5}[status]
                         self.failed[key] = (time.monotonic()+delay, status)
                         if len(self.failed) > 1024:
@@ -169,15 +195,124 @@ class Artwork:
             if not state[1]:
                 del self.locks[key]
 
-    async def fetch(self, get, key, start):
-        async with self.slots:
+    def profile(self, key):
+        return self.profiles.setdefault((key[0], key[2]), Comparison())
+
+    async def measure(self, get, key, mode):
+        start = time.monotonic()
+        body, mime = await _fetch(get, key, mode)
+        received = time.monotonic()
+        size = len(body)
+        if mode == "original":
+            scaled = await self.hass.async_add_executor_job(resize, body, key[2])
+            if not scaled:
+                raise _error(404)
+            body, mime = scaled, "image/jpeg"
+        ready = time.monotonic()
+        metrics = ((received-start)*1000, (ready-start)*1000, size, len(body))
+        _LOGGER.debug("Artwork %s %s fetch_ms=%.1f ready_ms=%.1f received=%d output=%d",
+                      key[2], mode, *metrics)
+        return (body, mime), metrics
+
+    def idle(self):
+        return not self.foreground and time.monotonic()-self.last_request > 1
+
+    async def fetch(self, get, key, start, background):
+        async with self.slots.slot(key[2] == "art"):
             sent = time.monotonic()
+            profile = self.profile(key)
+            compare = background and profile.attempts < 6 and len(profile.pairs) < 4
+            original = bool(profile.attempts % 2) if compare else profile.original
+            first, second = (("original", "transcode") if original else ("transcode", "original"))
+            if compare:
+                profile.attempts += 1
             try:
                 async with asyncio.timeout(15):
-                    value = await _fetch(get, key)
+                    try:
+                        value, metrics = await self.measure(get, key, first)
+                    except (Unsupported, web.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
+                        if not original and not isinstance(exc, Unsupported):
+                            raise
+                        compare = False
+                        try:
+                            value, metrics = await self.measure(get, key, second)
+                        except Unsupported:
+                            raise _error(404) from None
+                    if compare:
+                        self.probe = (profile, first, metrics, second)
             finally:
-                _LOGGER.debug("Artwork %s before_plex_ms=%.1f plex_ms=%.1f",
-                              key[2], (sent-start)*1000, (time.monotonic()-sent)*1000)
-            # Bound bodies retained while writes contend for the executor.
+                elapsed = time.monotonic()-sent
+                if not background:
+                    self.slots.observe(elapsed)
+                _LOGGER.debug("Artwork %s before_plex_ms=%.1f plex_ms=%.1f background=%s",
+                              key[2], (sent-start)*1000, elapsed*1000, background)
             await self.disk(key, value)
             return value
+
+    def schedule(self, sources, rows, scope, transport, current):
+        # Warm only a screenful of recent items, even in very large libraries.
+        def added(row):
+            try:
+                return int(row.get("added") or 0)
+            except (TypeError, ValueError):
+                return 0
+        recent = sorted(rows, key=added, reverse=True)[:12]
+        jobs = []
+        for kind, count in (("thumb", 12), ("art", 4)):
+            for row in recent[:count]:
+                index = row.get("_image_source")
+                number = row.get("key")
+                revision = row.get(f"_{kind}_revision")
+                if (type(index) is not int or not 0 <= index < len(sources)
+                        or sources[index]["provider"] != "plex"
+                        or not row.get(f"_has_{kind}")
+                        or not re.fullmatch(r"[0-9]{1,19}", str(number))
+                        or not re.fullmatch(r"[a-f0-9]{16}", str(revision))):
+                    continue
+                source = sources[index]
+                key = (scope([source]), str(number), kind, revision)
+                jobs.append((key, source))
+        signature = tuple(key for key, _ in jobs)
+        now = time.monotonic()
+        if self.warm_plan == signature and now-self.scheduled < 900:
+            return
+        self.stop()
+        self.warm_plan, self.scheduled = signature, now
+        if jobs:
+            self.worker = self.hass.async_create_background_task(
+                self.warm(jobs, transport, current), "mediarr-artwork")
+
+    def stop(self):
+        if self.worker and not self.worker.done():
+            self.worker.cancel()
+        self.warm_plan = None
+
+    async def warm(self, jobs, transport, current):
+        failures = 0
+        for key, source in jobs:
+            await asyncio.sleep(.2)
+            while not self.idle():
+                await asyncio.sleep(.5)
+            if not current():
+                return
+            try:
+                generation = self.generation
+                get = transport(source)
+                self.probe = None
+                await self.load(key, get, background=True)
+                # The first response is now published and its lock released.
+                if self.probe and generation == self.generation and self.idle() and current():
+                    profile, first, metrics, second = self.probe
+                    try:
+                        async with self.slots.slot(key[2] == "art"):
+                            async with asyncio.timeout(4):
+                                _, other = await self.measure(get, key, second)
+                    except (Unsupported, web.HTTPException, aiohttp.ClientError, TimeoutError):
+                        continue
+                    if generation != self.generation or not current():
+                        continue
+                    profile.pairs.append((metrics, other) if first == "original" else (other, metrics))
+            except web.HTTPException:
+                failures += 1
+                if failures >= 2:
+                    return

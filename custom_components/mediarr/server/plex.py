@@ -13,6 +13,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 from homeassistant.const import CONF_TOKEN, CONF_URL
 import homeassistant.helpers.config_validation as cv
+from ..artwork_policy import MAX_IMAGE, SIZES, resize
 from ..common.const import CONF_MAX_ITEMS, DEFAULT_MAX_ITEMS
 from ..common.tmdb_sensor import TMDBMediaSensor
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -22,7 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 
 def _image_filename(base_url, item_id, image_type, source):
     """Use the same raw thumb/art revision as library.plex_item."""
-    server = hashlib.sha256(base_url.encode()).hexdigest()[:16]
+    server = hashlib.sha256(("scaled-v1:" + base_url).encode()).hexdigest()[:16]
     revision = hashlib.sha256(source.encode()).hexdigest()[:16]
     return f"plex_{server}_{item_id}_{image_type}_{revision}.jpg"
 
@@ -38,6 +39,20 @@ def _store_image(path, content):
             temp.replace(path)
         finally:
             temp.unlink(missing_ok=True)
+
+
+def _scaled_file(path, previous, kind, body=None):
+    if path.is_file():
+        return True
+    if body is None:
+        if previous.is_symlink() or not previous.is_file() or previous.stat().st_size > MAX_IMAGE:
+            return False
+        body = previous.read_bytes()
+    scaled = resize(body, kind)
+    if not scaled:
+        return False
+    _store_image(path, scaled)
+    return True
 
 
 def _normalize_base_url(url: str) -> str:
@@ -282,34 +297,60 @@ class PlexMediarrSensor(TMDBMediaSensor):
         cached_path = Path(self.hass.config.path("www/mediarr/cache")) / file_name
         self._current_images.add(file_name)
         local_url = f"/local/mediarr/cache/{file_name}"
-        if await self.hass.async_add_executor_job(cached_path.is_file):
-            return local_url
-
+        legacy = hashlib.sha256(self._base_url.encode()).hexdigest()[:16]
+        previous = cached_path.with_name("plex_" + legacy + "_" + file_name.split("_", 2)[2])
+        kind = "thumb" if image_type == "poster" else "art"
         try:
+            if await self.hass.async_add_executor_job(_scaled_file, cached_path, previous, kind):
+                return local_url
+            width, height = SIZES[kind]
+            # Never send arbitrary XML URLs to the Plex transcoder.
+            choices = [(url, None)]
+            if re.fullmatch(r"/library/metadata/[0-9]+/(?:thumb|art)(?:/[0-9]+)?", parsed.path):
+                choices.append((self._base_url + "/photo/:/transcode", {
+                    "url": parsed.path, "width": width, "height": height,
+                    "minSize": 0, "upscale": 0,
+                }))
             async with async_timeout.timeout(10):
-                async with self._session.get(
-                    url,
-                    headers={"X-Plex-Token": self._token},
-                    allow_redirects=False,
-                    ssl=self._verify_ssl,
-                ) as response:
-                    if response.status != 200 or not response.content_type.startswith("image/"):
-                        return None
-                    content = await response.read()
-                    if not content:
-                        return None
-                    await self.hass.async_add_executor_job(_store_image, cached_path, content)
-                    return local_url
+                for route, params in choices:
+                    async with self._session.get(
+                        route, params=params,
+                        headers={"X-Plex-Token": self._token},
+                        allow_redirects=False, ssl=self._verify_ssl,
+                    ) as response:
+                        if response.status == 413:
+                            continue
+                        if response.status != 200 or not response.content_type.startswith("image/"):
+                            break
+                        if (response.content_length or 0) > MAX_IMAGE:
+                            continue
+                        content = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            if len(content) + len(chunk) > MAX_IMAGE:
+                                break
+                            content.extend(chunk)
+                        else:
+                            if await self.hass.async_add_executor_job(
+                                _scaled_file, cached_path, previous, kind, bytes(content)
+                            ):
+                                return local_url
         except Exception as err:
             _LOGGER.warning("Plex %s download failed for %s (%s)", image_type, item_id, type(err).__name__)
-            return None
+        # Keep a matching working file during an unsuccessful migration.
+        if await self.hass.async_add_executor_job(
+            lambda: not previous.is_symlink() and previous.is_file()
+        ):
+            self._current_images.add(previous.name)
+            return f"/local/mediarr/cache/{previous.name}"
+        return None
 
     async def _clean_unused_images(self, current_images):
         """Retire old versions for this server and unversioned legacy files."""
         cache_dir = Path(self.hass.config.path("www/mediarr/cache"))
         server = hashlib.sha256(self._base_url.encode()).hexdigest()[:16]
+        scaled = hashlib.sha256(("scaled-v1:" + self._base_url).encode()).hexdigest()[:16]
         owned = re.compile(
-            rf"plex_(?:{server}_[0-9]+_(?:poster|backdrop)_[0-9a-f]{{16}}|[0-9]+_(?:poster|backdrop))\.jpg"
+            rf"plex_(?:(?:{server}|{scaled})_[0-9]+_(?:poster|backdrop)_[0-9a-f]{{16}}|[0-9]+_(?:poster|backdrop))\.jpg"
         )
 
         def _do_cleanup():

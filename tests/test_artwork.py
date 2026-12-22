@@ -89,6 +89,11 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_and_invalid_responses(self):
         self.status = 404
+        from io import BytesIO
+        from PIL import Image
+        out = BytesIO()
+        Image.new("RGB", (720, 1080), "blue").save(out, "JPEG")
+        self.body = out.getvalue()
         await self.loader.load(self.key, self.get)
         self.assertEqual(self.calls[1][0], "/library/metadata/77/thumb")
         self.status = 200

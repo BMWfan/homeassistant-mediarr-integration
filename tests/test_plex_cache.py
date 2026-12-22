@@ -1,5 +1,9 @@
 # Synthetic Plex responses and a real temporary image cache.
 import asyncio
+import hashlib
+from io import BytesIO
+from PIL import Image
+from custom_components.mediarr.artwork_policy import resize
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,6 +14,12 @@ from custom_components.mediarr.library import plex_item
 from custom_components.mediarr.server.plex import PlexMediarrSensor
 
 
+def jpeg(color):
+    out = BytesIO()
+    Image.new("RGB", (800, 1200), color).save(out, "JPEG")
+    return out.getvalue()
+
+
 class PlexCacheTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -17,8 +27,14 @@ class PlexCacheTests(unittest.IsolatedAsyncioTestCase):
         self.cache = Path(directory.name)
         hass = Mock(async_add_executor_job=asyncio.to_thread)
         hass.config.path.return_value = directory.name
-        self.response = MagicMock(status=200, content_type="image/jpeg")
-        self.response.read = AsyncMock(return_value=b"first")
+        self.response = MagicMock(status=200, content_type="image/jpeg", content_length=None)
+        self.payload = jpeg("red")
+
+        async def chunks(size):
+            for i in range(0, len(self.payload), size):
+                yield self.payload[i:i+size]
+
+        self.response.content.iter_chunked = chunks
         self.session = MagicMock()
         self.session.get.return_value.__aenter__.return_value = self.response
         self.sensor = PlexMediarrSensor(hass, self.session, {
@@ -39,16 +55,44 @@ class PlexCacheTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(url.startswith("/local/mediarr/cache/"))
         return self.cache / Path(url).name
 
+    async def test_upgrade_scales_existing_file_without_network(self):
+        scope = hashlib.sha256(self.sensor._base_url.encode()).hexdigest()[:16]
+        rev = plex_item(self.movie.attrib)["_thumb_revision"]
+        legacy = self.cache / f"plex_{scope}_42_poster_{rev}.jpg"
+        legacy.write_bytes(self.payload)
+        path = self.file(await self.poster())
+        self.session.get.assert_not_called()
+        self.assertNotEqual(path, legacy)
+        with Image.open(path) as image:
+            self.assertEqual(image.size, (360, 540))
+        self.assertLess(path.stat().st_size, len(self.payload))
+        self.assertEqual(self.file(await self.poster()), path)
+        self.session.get.assert_not_called()
+
+    async def test_oversize_migration_retains_previous_on_plex_failure(self):
+        scope = hashlib.sha256(self.sensor._base_url.encode()).hexdigest()[:16]
+        rev = plex_item(self.movie.attrib)["_thumb_revision"]
+        legacy = self.cache / f"plex_{scope}_42_poster_{rev}.jpg"
+        legacy.write_bytes(self.payload + bytes(5*1024*1024))
+        self.response.content_length = legacy.stat().st_size
+        self.assertEqual(self.file(await self.poster()), legacy)
+        self.assertTrue(legacy.exists())
+        self.assertEqual(self.session.get.call_count, 2)
+        self.assertTrue(self.session.get.call_args.args[0].endswith("/photo/:/transcode"))
+        self.response.content_length = len(self.payload)
+        self.assertNotEqual(self.file(await self.poster()), legacy)
+        self.assertFalse(legacy.exists())
+
     async def test_poster_revision(self):
         first = await self.poster()
-        self.assertEqual(self.file(first).read_bytes(), b"first")
+        self.assertEqual(self.file(first).read_bytes(), resize(jpeg("red"), "thumb"))
         self.assertEqual(await self.poster(), first)
         self.session.get.assert_called_once()
         self.movie.set("thumb", "/library/metadata/42/thumb/2")
-        self.response.read.return_value = b"second"
+        self.payload = jpeg("blue")
         second = await self.poster()
         self.assertNotEqual(first, second)
-        self.assertEqual(self.file(second).read_bytes(), b"second")
+        self.assertEqual(self.file(second).read_bytes(), resize(jpeg("blue"), "thumb"))
         self.assertIn(plex_item(self.movie.attrib)["_thumb_revision"], second)
         self.assertFalse(self.file(first).exists())
         self.assertEqual(self.session.get.call_count, 2)
@@ -59,24 +103,24 @@ class PlexCacheTests(unittest.IsolatedAsyncioTestCase):
         self.response.status = 503
         self.assertEqual(await self.poster(), "/fallback")
         self.response.status = 200
-        self.response.read.return_value = b"recovered"
-        self.assertEqual(self.file(await self.poster()).read_bytes(), b"recovered")
+        self.payload = jpeg("yellow")
+        self.assertEqual(self.file(await self.poster()).read_bytes(), resize(jpeg("yellow"), "thumb"))
 
     async def test_server_isolation(self):
         first = await self.poster()
         self.sensor._base_url = "http://another.invalid"
-        self.response.read.return_value = b"another"
+        self.payload = jpeg("green")
         other = await self.poster()
         self.assertNotEqual(other, first)
-        self.assertEqual(self.file(other).read_bytes(), b"another")
-        self.assertEqual(self.file(first).read_bytes(), b"first")
+        self.assertEqual(self.file(other).read_bytes(), resize(jpeg("green"), "thumb"))
+        self.assertEqual(self.file(first).read_bytes(), resize(jpeg("red"), "thumb"))
 
     async def test_upgrade(self):
         legacy = self.cache / "plex_42_poster.jpg"
         legacy.write_bytes(b"old")
         unrelated = self.cache / "jellyfin_42_poster.jpg"
         unrelated.write_bytes(b"other")
-        self.assertEqual(self.file(await self.poster()).read_bytes(), b"first")
+        self.assertEqual(self.file(await self.poster()).read_bytes(), resize(jpeg("red"), "thumb"))
         self.assertFalse(legacy.exists())
         self.assertTrue(unrelated.exists())
 
@@ -109,10 +153,10 @@ class PlexCacheTests(unittest.IsolatedAsyncioTestCase):
         self.response.content_type = "text/html"
         self.assertEqual(await self.poster(), "/fallback")
         self.response.content_type = "image/jpeg"
-        self.response.read.return_value = b""
+        self.payload = b""
         self.assertEqual(await self.poster(), "/fallback")
-        self.response.read.return_value = b"valid"
-        self.assertEqual(self.file(await self.poster()).read_bytes(), b"valid")
+        self.payload = jpeg("white")
+        self.assertEqual(self.file(await self.poster()).read_bytes(), resize(jpeg("white"), "thumb"))
 
     async def test_origin_and_header(self):
         self.movie.set("thumb", "https://other.invalid/image")
