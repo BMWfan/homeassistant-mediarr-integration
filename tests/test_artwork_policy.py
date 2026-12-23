@@ -106,27 +106,41 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("artwork" in connection.send_result.call_args.args[1]["cache"], admin)
             self.assertEqual(shared["cache"], {})
 
-    async def test_adaptive_capacity_and_reserved_slot(self):
+    async def test_banner_queue_cannot_take_cover_slots(self):
         slots = Capacity()
-        for _ in range(12):
-            slots.observe(2)
-        self.assertEqual(slots.limit, 2)
         entered = asyncio.Event()
 
         async def banner():
             async with slots.slot(True):
                 entered.set()
-        async with slots.slot(False):
+        async with slots.slot(True), slots.slot(True):
             task = asyncio.create_task(banner())
             await asyncio.sleep(0)
             self.assertFalse(entered.is_set())
-            async with slots.slot(False):
-                self.assertEqual(slots.active, 2)
+            async with slots.slot(False), slots.slot(False):
+                self.assertEqual(slots.limit, 4)
+                self.assertTrue(slots.all_images.locked())
+                self.assertFalse(entered.is_set())
         await asyncio.wait_for(task, 1)
-        for _ in range(20):
-            slots.observe(.1)
-        self.assertEqual(slots.limit, 4)
-        self.assertEqual(slots.active, 0)
+        self.assertFalse(slots.all_images.locked())
+
+    async def test_rotating_idle_batches(self):
+        self.loader.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro)
+        self.loader.warm = AsyncMock()
+        rows = [dict(key=str(i),added=i,_image_source=0,_has_thumb=True,_has_art=True,
+                     _thumb_revision="a"*16,_art_revision="b"*16) for i in range(10000)]
+        args = [{"provider":"plex"}], rows, lambda _: "scope", lambda _: self.get, lambda: True
+        batches = []
+        for _ in range(2):
+            self.loader.schedule(*args)
+            await self.loader.worker
+            jobs = self.loader.warm.call_args.args[0]
+            self.assertEqual(len(jobs), 48)
+            self.assertEqual(len(set(key for key,_ in jobs)), 48)
+            batches.append([key for key, _ in jobs])
+            self.loader.scheduled -= 901
+        self.assertEqual(batches[0][:16], batches[1][:16])
+        self.assertTrue(set(batches[0][16:]).isdisjoint(batches[1][16:]))
 
     async def test_idle_only_bounded_scope_and_cancellation(self):
         self.loader.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro)
@@ -183,3 +197,25 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         await self.loader.warm(self.jobs[:1], lambda _: self.get, lambda: True)
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.loader.profile(key).summary()["status"], "insufficient_data")
+
+    async def test_disk_hit_preserves_remaining_lifetime(self):
+        from unittest.mock import patch
+        from custom_components.mediarr import artwork
+        key = self.jobs[0][0]
+        self.loader.disk = AsyncMock(return_value=(self.small, "image/jpeg", 50))
+        with patch.object(artwork.time, "time", return_value=50+7*86400-10):
+            self.assertEqual((await self.loader.load(key, self.get))[1], "disk")
+        self.assertAlmostEqual(artwork.time.monotonic()-self.loader.cache[key][0],
+                               7*86400-10, delta=1)
+        self.loader.disk = AsyncMock(return_value=None)
+        self.loader.cache[key] = (self.loader.cache[key][0]-11, *self.loader.cache[key][1:])
+        self.assertEqual((await self.loader.load(key, self.get))[1], "plex")
+
+    async def test_warm_skips_missing_items_and_stops_on_outage(self):
+        from aiohttp import web
+        self.loader.load = AsyncMock(side_effect=[web.HTTPNotFound(), web.HTTPNotFound(), None])
+        await self.loader.warm(self.jobs[:3], lambda _: self.get, lambda: True)
+        self.assertEqual(self.loader.load.await_count, 3)
+        self.loader.load = AsyncMock(side_effect=web.HTTPBadGateway())
+        await self.loader.warm(self.jobs, lambda _: self.get, lambda: True)
+        self.assertEqual(self.loader.load.await_count, 2)

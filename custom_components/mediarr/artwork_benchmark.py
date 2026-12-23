@@ -5,7 +5,10 @@ import re
 from statistics import median
 import time
 
+from aiohttp import web
+
 COUNT = 8
+CANDIDATES = COUNT + 2
 ORDER = (("original", 2), ("transcode", 4), ("transcode", 2), ("original", 4))
 TIMEOUT = 180
 
@@ -29,14 +32,14 @@ def select(rows, source, kind):
                 and re.fullmatch(r"[0-9]{1,19}", number)
                 and isinstance(revision, str) and re.fullmatch("[a-f0-9]{16}", revision)):
             keys.setdefault(number, (None, number, kind, revision))
-            if len(keys) == COUNT:
+            if len(keys) == CANDIDATES:
                 break
     return list(keys.values())
 
 
 async def compare(keys, measure, valid, report, current=lambda: True):
     """Prime both paths, then run mirrored rounds against the identical row."""
-    if len(keys) != COUNT:
+    if not COUNT <= len(keys) <= CANDIDATES:
         raise ValueError("Incomplete sample")
     completed = 0
 
@@ -52,12 +55,53 @@ async def compare(keys, measure, valid, report, current=lambda: True):
         report.update(completed=completed)
         return metrics
 
-    for index, key in enumerate(keys):
+    # First contact per route in this run. Plex may already have a
+    # rendition. Never evict user caches or treat these as proven cold hits.
+    selected = []
+    first = []
+    excluded = 0
+    for key in keys:
         if not current():
             raise Interrupted
         modes = ("original", "transcode")
-        for mode in modes[::-1] if index % 2 else modes:
-            await request(key, mode)
+        if len(selected) % 2:
+            modes = modes[::-1]
+        pair = {}
+        for mode in modes:
+            try:
+                pair[mode] = await request(key, mode)
+            except web.HTTPRequestEntityTooLarge:
+                if mode != "original":
+                    raise
+                excluded += 1
+                report.update(oversized_originals=excluded)
+                break
+        if len(pair) == 2:
+            selected.append(key)
+            first.append((modes[0], pair))
+        if len(selected) == COUNT:
+            break
+    if not valid() or not current():
+        raise Interrupted
+    if len(selected) < COUNT:
+        report.update(status="insufficient_data", count=len(selected))
+        return
+    keys = selected
+    initial = {}
+    for mode in ("original", "transcode"):
+        samples = [pair[mode] for _, pair in first]
+        initial[mode] = {
+            "fetch_median_ms": round(median(m[0] for m in samples), 1),
+            "ready_median_ms": round(median(m[1] for m in samples), 1),
+            "received_bytes": sum(m[2] for m in samples),
+            "output_bytes": sum(m[3] for m in samples),
+            "first_in_pair_median_ms": round(median(
+                pair[mode][1] for opener, pair in first if opener == mode), 1),
+        }
+    initial["original_wins"] = sum(pair["original"][1] < pair["transcode"][1]
+                                   for _, pair in first)
+    initial["transcode_wins"] = sum(pair["transcode"][1] < pair["original"][1]
+                                    for _, pair in first)
 
     batches = []
     for mode, limit in ORDER + ORDER[::-1]:
@@ -91,7 +135,8 @@ async def compare(keys, measure, valid, report, current=lambda: True):
         })
     if not valid() or not current():
         raise Interrupted
-    report.update(status="complete", batches=batches, count=COUNT)
+    report.update(status="complete", first_pass=initial, batches=batches, count=COUNT,
+                  oversized_originals=excluded)
 
 
 async def run(artwork, get, keys, valid, report, current=lambda: True):

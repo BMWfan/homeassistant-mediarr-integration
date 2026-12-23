@@ -19,7 +19,7 @@ from .artwork_policy import Capacity, Comparison, MAX_IMAGE, SIZES, resize
 
 _LOGGER = logging.getLogger(__name__)
 DISK_BYTES = 128 * 1024 * 1024
-DAY = 86400
+REVISION_TTL = 7 * 86400
 TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"}
 ERRORS = {404: web.HTTPNotFound, 502: web.HTTPBadGateway}
 
@@ -62,16 +62,16 @@ def _disk(directory, key, value=None):
         now = int(time.time())
         if value is None:
             row = db.execute(
-                "SELECT body, mime FROM images WHERE id=? AND created BETWEEN ? AND ? "
-                "AND length(body) BETWEEN 1 AND ?", (digest, now-DAY+1, now, MAX_IMAGE)
+                "SELECT body, mime, created FROM images WHERE id=? AND created BETWEEN ? AND ? "
+                "AND length(body) BETWEEN 1 AND ?", (digest, now-REVISION_TTL+1, now, MAX_IMAGE)
             ).fetchone()
-            if row and row[1] in TYPES and _matches(*row):
+            if row and row[1] in TYPES and _matches(*row[:2]):
                 return row
             return None
         body, mime = value
         db.execute("INSERT OR REPLACE INTO images VALUES (?, ?, ?, ?)",
                    (digest, now, mime, body))
-        db.execute("DELETE FROM images WHERE created<=?", (now-DAY,))
+        db.execute("DELETE FROM images WHERE created<=?", (now-REVISION_TTL,))
         db.execute("DELETE FROM images WHERE rowid IN (SELECT rowid FROM "
                    "(SELECT rowid, sum(length(body)) OVER (ORDER BY rowid DESC) AS bytes, "
                    "row_number() OVER (ORDER BY rowid DESC) AS pos FROM images) "
@@ -118,7 +118,7 @@ class Artwork:
         self.diagnostic = None
         self.worker = None
         self.warm_plan = None
-        self.banners = asyncio.Semaphore(2)
+        self.warm_offset = 0
         self.locks = {}
         self.failed = OrderedDict()
         self.disk_lock = asyncio.Lock()
@@ -156,7 +156,7 @@ class Artwork:
         try:
             async with state[0]:
                 cached = self.cache.get(key)
-                if cached and time.monotonic()-cached[0] < (DAY if key[3] else 300):
+                if cached and time.monotonic()-cached[0] < (REVISION_TTL if key[3] else 300):
                     self.cache.move_to_end(key)
                     return cached[1:], "memory"
                 failure = self.failed.get(key)
@@ -171,11 +171,7 @@ class Artwork:
                     origin = "plex"
                     try:
                         async with asyncio.timeout(25):
-                            if key[2] == "art":
-                                async with self.banners:
-                                    value = await self.fetch(get, key, start, background)
-                            else:
-                                value = await self.fetch(get, key, start, background)
+                            value = await self.fetch(get, key, start, background)
                     except (aiohttp.ClientError, TimeoutError, web.HTTPException) as exc:
                         status = exc.status if isinstance(exc, web.HTTPException) else 502
                         if background:
@@ -185,9 +181,14 @@ class Artwork:
                         if len(self.failed) > 1024:
                             self.failed.popitem(last=False)
                         raise _error(status) from None
-                body, mime = value
+                if origin == "disk":
+                    body, mime, created = value
+                    age = max(0, time.time() - created)
+                else:
+                    body, mime = value
+                    age = 0
                 item = (body, mime, '"' + hashlib.sha256(body).hexdigest() + '"')
-                self.cache[key] = (time.monotonic(), *item)
+                self.cache[key] = (time.monotonic()-age, *item)
                 self.cache.move_to_end(key)
                 while len(self.cache) > 256 or sum(len(v[1]) for v in self.cache.values()) > 32*1024*1024:
                     self.cache.popitem(last=False)
@@ -244,24 +245,23 @@ class Artwork:
                         self.probe = (profile, first, metrics, second)
             finally:
                 elapsed = time.monotonic()-sent
-                if not background:
-                    self.slots.observe(elapsed)
                 _LOGGER.debug("Artwork %s before_plex_ms=%.1f plex_ms=%.1f background=%s",
                               key[2], (sent-start)*1000, elapsed*1000, background)
             await self.disk(key, value)
             return value
 
     def schedule(self, sources, rows, scope, transport, current):
-        # Warm only a screenful of recent items, even in very large libraries.
+        # Keep the landing screen hot, then advance through older titles in
+        # small batches. Only a complete library refresh can start a batch.
         def added(row):
             try:
                 return int(row.get("added") or 0)
             except (TypeError, ValueError):
                 return 0
-        recent = sorted(rows, key=added, reverse=True)[:12]
+        recent = sorted(rows, key=added, reverse=True)
         jobs = []
-        for kind, count in (("thumb", 12), ("art", 4)):
-            for row in recent[:count]:
+        def append_images(kind, batch):
+            for row in batch:
                 index = row.get("_image_source")
                 number = row.get("key")
                 revision = row.get(f"_{kind}_revision")
@@ -274,10 +274,22 @@ class Artwork:
                 source = sources[index]
                 key = (scope([source]), str(number), kind, revision)
                 jobs.append((key, source))
+        append_images("thumb", recent[:12])
+        append_images("art", recent[:4])
         signature = tuple(key for key, _ in jobs)
         now = time.monotonic()
-        if self.warm_plan == signature and now-self.scheduled < 900:
+        if self.warm_plan == signature and (
+                now-self.scheduled < 900 or self.worker and not self.worker.done()):
             return
+        if self.diagnostic and not self.diagnostic.done():
+            return
+        # Advance independently for each kind, wrapping to the first older
+        # item when the end of the current snapshot has been reached.
+        for kind, head, size in (("thumb", 12, 24), ("art", 4, 8)):
+            pages = max(1, (len(recent)-head+size-1)//size)
+            start = head + self.warm_offset % pages * size
+            append_images(kind, recent[start:start+size])
+        self.warm_offset += 1
         self.stop()
         self.warm_plan, self.scheduled = signature, now
         if jobs:
@@ -295,7 +307,7 @@ class Artwork:
         self.warm_plan = None
 
     async def warm(self, jobs, transport, current):
-        failures = 0
+        failures = skipped = 0
         for key, source in jobs:
             await asyncio.sleep(.2)
             while not self.idle():
@@ -319,7 +331,12 @@ class Artwork:
                     if generation != self.generation or not current():
                         continue
                     profile.pairs.append((metrics, other) if first == "original" else (other, metrics))
-            except web.HTTPException:
+            except web.HTTPException as exc:
+                if exc.status in (404, 413):
+                    skipped += 1
+                    if skipped >= 6:
+                        return
+                    continue
                 failures += 1
                 if failures >= 2:
                     return

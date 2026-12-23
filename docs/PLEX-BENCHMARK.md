@@ -43,11 +43,20 @@ or item identifier is accepted from a WebSocket caller.
 ## Reading the result
 
 Each invocation uses eight recent movies with distinct Plex keys. It bypasses
-Mediarr image caches, primes both routes in alternating order (16 reads), then
-runs four combinations in forward and reverse order (64 reads). This tests
-warm Plex behavior. Plex may itself cache renditions. Budget up to 80 image
+Mediarr image caches. The first pass tries each route once per image, alternating
+which goes first. If an original exceeds 5 MiB, the pair is discarded and a
+replacement is tried in the same order. Up to ten candidates are considered
+(20 reads maximum). Fewer than eight usable pairs returns insufficient_data.
+The same eight accepted images then run through four combinations in forward
+and reverse order (64 warm reads). Budget up to 84 image
 requests per invocation, 5 MiB maximum per image. Do not compare different
 hosts or samples as if they were paired. Repeat during several idle windows.
+
+Read `first_pass` separately. The ready-time wins compare both routes on the
+same image. Ties count for neither route. `first_in_pair_median_ms` uses only
+the four occasions when each route ran first. These are different movies.
+`oversized_originals` counts excluded images. Plex may already cache either
+route, so the first pass does not prove a cache miss on Plex.
 
 Compare `row_ms` in both rounds at fixed concurrency for route choice, and at
 fixed route for concurrency. Opposing results are inconclusive. The elapsed
@@ -57,3 +66,20 @@ slot waits and original resizing. `first_ms` measures first completion.
 are per image. Byte fields are batch totals. The diagnostic isolates 2 vs 4
 slots and does not apply the production banner cap. It excludes browser
 transfer, layout and display. Use the card's local timing snippet separately.
+
+## Normal loading
+
+The integration allows four concurrent upstream requests, including at most
+two banners. A slow response no longer reduces both server and card capacity.
+Revision-keyed images expire seven days after creation, including after a
+restart. Memory and disk remain bounded at 32 and 128 MiB of payload. A new
+revision or source uses a different key. Legacy unversioned images keep the
+five-minute memory lifetime. HTTP cache headers are unchanged.
+
+On complete refresh the integration considers the newest 12 covers and four
+banners plus a rotating window of 24 older covers and eight banners. One
+background worker runs on idle, skips hits and stops on repeated errors.
+Unchanged landing selections are scheduled at most once per 15 minutes.
+Rotation advances on refresh and restarts with the integration. This is
+opportunistic preparation, not a bulk library download. Rollback restores
+the old limits and expiry on the same cache schema.

@@ -129,3 +129,39 @@ class BenchmarkTests(IsolatedAsyncioTestCase):
         self.assertNotIn("batches", result)
         rows = [dict(self.rows[0], media_type="tv", added=9), dict(self.rows[1], added=2)]
         self.assertEqual(select(rows, 0, "thumb"), self.keys[1:2])
+
+    async def test_first_pass_separate_from_warm_batches_and_balanced_after_413(self):
+        from aiohttp import web
+        calls = []
+        async def sample(get, key, mode):
+            calls.append((key, mode))
+            if key == self.keys[1] and mode == "original":
+                raise web.HTTPRequestEntityTooLarge(max_size=10, actual_size=11)
+            ready = (40 if mode == "original" else 90) if len(calls) <= 18 else 7
+            return None, (2, ready, 30, 20)
+
+        spare = (None, "88", "thumb", "a"*16)
+        result = {}
+        await run(SimpleNamespace(measure=sample), None, self.keys+[spare], lambda: True, result)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["oversized_originals"], 1)
+        self.assertEqual(result["first_pass"]["original_wins"], 8)
+        self.assertEqual(result["first_pass"]["transcode_wins"], 0)
+        self.assertEqual(result["first_pass"]["transcode"]["first_in_pair_median_ms"], 90)
+        self.assertEqual([m for _, m in calls[:18:2]],
+                         ["original", "transcode", "transcode", "original", "transcode",
+                          "original", "transcode", "original", "transcode"])
+        self.assertEqual(len(calls), 82)
+        for i, batch in enumerate(result["batches"]):
+            self.assertEqual(batch["ready_median_ms"], 7)
+            self.assertEqual([k for k, _ in calls[18+8*i:26+8*i]],
+                             self.keys[:1]+self.keys[2:]+[spare])
+        result = {}
+        await run(SimpleNamespace(measure=sample), None, self.keys, lambda: True, result)
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertNotIn("batches", result)
+        self.assertNotIn("first_pass", result)
+
+    def test_candidate_budget(self):
+        rows = [dict(self.rows[0], key=str(i)) for i in range(1000)]
+        self.assertEqual(len(select(rows, 0, "thumb")), 10)

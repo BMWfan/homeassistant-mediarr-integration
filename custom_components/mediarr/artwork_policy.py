@@ -1,6 +1,6 @@
 # Bounded measurements, grouped by configured source and artwork kind.
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from io import BytesIO
 from statistics import median
 from threading import Lock
@@ -31,33 +31,19 @@ def resize(body, kind):
 
 
 class Capacity:
-    """Reserve foreground capacity. Existing requests drain on a downshift."""
-    def __init__(self):
-        self.limit = 4
-        self.active = self.slow = self.fast = 0
-        self.changed = asyncio.Event()
+    """Bound upstream traffic without treating a slow first render as overload."""
+    limit = 4
 
-    def observe(self, seconds):
-        self.slow = self.slow + 1 if seconds >= 1.2 else 0
-        self.fast = self.fast + 1 if seconds <= .45 else 0
-        if self.slow >= 3:
-            self.limit = max(2, self.limit - 1)
-            self.slow = 0
-        elif self.fast >= 6:
-            self.limit = min(4, self.limit + 1)
-            self.fast = 0
+    def __init__(self):
+        self.all_images = asyncio.Semaphore(self.limit)
+        self.banners = asyncio.Semaphore(2)
 
     @asynccontextmanager
     async def slot(self, banner):
-        while self.active >= self.limit - int(banner and self.limit == 2):
-            self.changed.clear()
-            await self.changed.wait()
-        self.active += 1
-        try:
-            yield
-        finally:
-            self.active -= 1
-            self.changed.set()
+        # Wait for banner capacity first so queued banners cannot block covers.
+        async with self.banners if banner else nullcontext():
+            async with self.all_images:
+                yield
 
 
 class Comparison:

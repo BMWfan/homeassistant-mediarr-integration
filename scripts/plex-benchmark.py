@@ -58,7 +58,7 @@ async def main(kind):
             } for item in items if item.get("type") == "movie"), 0, kind)
 
         keys = await sample()
-        if len(keys) != COUNT:
+        if len(keys) < COUNT:
             return {"status": "insufficient_data"}
         report = {"kind": kind, "environment": "standalone"}
         artwork = Artwork(SimpleNamespace(async_add_executor_job=asyncio.to_thread), {})

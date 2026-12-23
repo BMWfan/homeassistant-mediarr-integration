@@ -63,7 +63,9 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await cold.load(key, self.get))[1], "plex")
         self.assertEqual(self.calls[-1][1]["width"], 1280)
         self.assertNotEqual(self.calls[0][1]["url"], self.calls[2][1]["url"])
-        with patch.object(a.time, "time", return_value=a.time.time()+a.DAY+1):
+        with patch.object(a.time, "time", return_value=a.time.time()+6*86400):
+            self.assertIsNotNone(await cold.disk(self.key))
+        with patch.object(a.time, "time", return_value=a.time.time()+7*86400+1):
             self.assertIsNone(await cold.disk(self.key))
         self.assertEqual(len(self.calls), 4)
 
