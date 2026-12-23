@@ -21,6 +21,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.hass = SimpleNamespace(
             config=SimpleNamespace(path=lambda name: str(self.root / name)),
             async_add_executor_job=asyncio.to_thread,
+            async_create_background_task=lambda coro, name: asyncio.create_task(coro),
         )
         self.loader = a.Artwork(self.hass, OrderedDict())
         self.key = ("source", "77", "thumb", "1234567890abcdef")
@@ -56,6 +57,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(origin, "plex")
         self.assertEqual(self.calls[0][1]["width"], 360)
         self.assertEqual((await self.loader.load(self.key, self.get))[1], "memory")
+        await self.loader.writer
         cold = a.Artwork(self.hass, OrderedDict())
         self.assertEqual(await cold.load(self.key, self.get), (item, "disk"))
         for key in [("new", *self.key[1:]), (*self.key[:3], "a"*16),
@@ -63,6 +65,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await cold.load(key, self.get))[1], "plex")
         self.assertEqual(self.calls[-1][1]["width"], 1280)
         self.assertNotEqual(self.calls[0][1]["url"], self.calls[2][1]["url"])
+        await cold.writer
         with patch.object(a.time, "time", return_value=a.time.time()+6*86400):
             self.assertIsNotNone(await cold.disk(self.key))
         with patch.object(a.time, "time", return_value=a.time.time()+7*86400+1):
@@ -85,6 +88,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
         self.body = b"\xff\xd8\xffnew"
         self.assertEqual((await self.loader.load((*self.key[:3],"b"*16), self.get))[0][0], b"\xff\xd8\xffnew")
+        await self.loader.writer
         self.length = a.MAX_IMAGE+1
         with self.assertRaises(web.HTTPRequestEntityTooLarge):
             await self.loader.load((*self.key[:3],"c"*16), self.get)
@@ -98,6 +102,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.body = out.getvalue()
         await self.loader.load(self.key, self.get)
         self.assertEqual(self.calls[1][0], "/library/metadata/77/thumb")
+        await self.loader.writer
         self.status = 200
         self.mime = "text/html"
         for _ in range(2):
@@ -109,7 +114,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             await self.loader.load((*self.key[:3], "d"*16), self.get)
         self.assertEqual(len(self.calls), 4)
 
-    async def test_stalled_writes_hold_slots(self):
+    async def test_stalled_writes_do_not_hold_slots(self):
         resume = asyncio.Event()
         waiting = asyncio.Event()
         count = 0
@@ -118,7 +123,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             nonlocal count
             if value:
                 count += 1
-                if count == 4:
+                if count == 1:
                     waiting.set()
                 await resume.wait()
 
@@ -127,11 +132,15 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             ("source", str(i), "thumb", "a"*16), self.get)) for i in range(24)]
         try:
             await asyncio.wait_for(waiting.wait(), 2)
-            await asyncio.sleep(.025)
-            self.assertEqual(len(self.calls), 4)
+            await asyncio.wait_for(asyncio.gather(*tasks), 2)
+            self.assertEqual(len(self.calls), 24)
+            self.assertLessEqual(self.peak, 4)
+            self.assertEqual(count, 1)
+            self.assertEqual(len(self.loader.pending), 24)
         finally:
             resume.set()
             await asyncio.gather(*tasks)
+            await self.loader.writer
         self.assertEqual(count, 24)
 
     async def test_cancel_releases_slot_and_disk_failure_is_nonfatal(self):
@@ -145,6 +154,9 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(a, "_disk", side_effect=OSError):
             self.assertEqual((await self.loader.load(self.key, self.get))[1], "plex")
 
+            await self.loader.writer
+            self.assertFalse(self.loader.pending)
+
     async def test_mislabeled_body_never_cached(self):
         self.body = b"<html>not an image</html>"
         with self.assertRaises(web.HTTPNotFound):
@@ -156,6 +168,7 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             await self.loader.load(self.key, self.get)
             other = (*self.key[:3], "f"*16)
             await self.loader.load(other, self.get)
+            await self.loader.writer
             self.assertIsNone(await self.loader.disk(self.key))
             self.assertIsNotNone(await self.loader.disk(other))
 

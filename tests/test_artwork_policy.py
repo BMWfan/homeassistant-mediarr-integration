@@ -219,3 +219,47 @@ class PolicyTests(unittest.IsolatedAsyncioTestCase):
         self.loader.load = AsyncMock(side_effect=web.HTTPBadGateway())
         await self.loader.warm(self.jobs, lambda _: self.get, lambda: True)
         self.assertEqual(self.loader.load.await_count, 2)
+
+    async def test_persistence_bounds_include_active_write_and_stop(self):
+        from unittest.mock import patch
+        from custom_components.mediarr import artwork
+        self.loader.hass.config = SimpleNamespace()
+        self.loader.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro)
+        stalled = asyncio.Event()
+        async def hold(key, value):
+            await stalled.wait()
+        self.loader.disk = hold
+        with patch.object(artwork, "PENDING_BYTES", 10):
+            for key, _ in self.jobs:
+                self.loader.persist(key, (b"1234", "image/jpeg"))
+                await asyncio.sleep(0)
+            self.assertEqual(self.loader.pending_bytes, 8)
+            self.assertEqual(len(self.loader.pending), 2)
+            await self.loader.stop_writer()
+            self.assertFalse(self.loader.pending)
+            self.assertEqual(self.loader.pending_bytes, 0)
+        with patch.object(artwork, "PENDING_COUNT", 2):
+            for key, _ in self.jobs:
+                self.loader.persist(key, (b"12", "image/jpeg"))
+            self.assertEqual(len(self.loader.pending), 2)
+            await self.loader.stop_writer()
+            self.assertFalse(self.loader.pending)
+
+    async def test_unload_does_not_clear_replacement_writer(self):
+        self.loader.hass.config = SimpleNamespace()
+        self.loader.hass.async_create_background_task = lambda coro, name: asyncio.create_task(coro)
+        resume = asyncio.Event()
+        async def hold(key, value):
+            await resume.wait()
+        self.loader.disk = hold
+        value = (self.small, "image/jpeg")
+        self.loader.persist(self.jobs[0][0], value)
+        await asyncio.sleep(0)
+        old = self.loader.writer
+        old.add_done_callback(lambda _: self.loader.persist(self.jobs[1][0], value))
+        await self.loader.stop_writer()
+        self.assertIsNot(old, self.loader.writer)
+        self.assertIn(self.jobs[1][0], self.loader.pending)
+        resume.set()
+        await self.loader.writer
+        self.assertEqual(self.loader.pending_bytes, 0)

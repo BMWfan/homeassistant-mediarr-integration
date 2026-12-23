@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import logging
@@ -18,6 +18,8 @@ from aiohttp import web
 from .artwork_policy import Capacity, Comparison, MAX_IMAGE, SIZES, resize
 
 _LOGGER = logging.getLogger(__name__)
+PENDING_BYTES = 8 * 1024 * 1024
+PENDING_COUNT = 64
 DISK_BYTES = 128 * 1024 * 1024
 REVISION_TTL = 7 * 86400
 TYPES = {"image/jpeg", "image/png", "image/webp", "image/avif", "image/gif"}
@@ -54,11 +56,9 @@ def _disk(directory, key, value=None):
     if directory.is_symlink():
         return None
     path = directory / "renditions.sqlite"
-    if path.is_symlink():
+    if path.is_symlink() or (value is None and not path.is_file()):
         return None
-    with closing(sqlite3.connect(path, timeout=1)) as db, db:
-        db.execute("CREATE TABLE IF NOT EXISTS images "
-                   "(id TEXT PRIMARY KEY, created INTEGER, mime TEXT, body BLOB)")
+    with closing(sqlite3.connect(path, timeout=1 if value else .05)) as db, db:
         now = int(time.time())
         if value is None:
             row = db.execute(
@@ -68,9 +68,11 @@ def _disk(directory, key, value=None):
             if row and row[1] in TYPES and _matches(*row[:2]):
                 return row
             return None
-        body, mime = value
+        db.execute("CREATE TABLE IF NOT EXISTS images "
+                   "(id TEXT PRIMARY KEY, created INTEGER, mime TEXT, body BLOB)")
+        body, mime, created = value
         db.execute("INSERT OR REPLACE INTO images VALUES (?, ?, ?, ?)",
-                   (digest, now, mime, body))
+                   (digest, created, mime, body))
         db.execute("DELETE FROM images WHERE created<=?", (now-REVISION_TTL,))
         db.execute("DELETE FROM images WHERE rowid IN (SELECT rowid FROM "
                    "(SELECT rowid, sum(length(body)) OVER (ORDER BY rowid DESC) AS bytes, "
@@ -121,12 +123,57 @@ class Artwork:
         self.warm_offset = 0
         self.locks = {}
         self.failed = OrderedDict()
-        self.disk_lock = asyncio.Lock()
+        self.read_slots = asyncio.Semaphore(4)
+        self.pending = OrderedDict()
+        self.pending_bytes = 0
+        self.writer = None
+
+    def persist(self, key, value):
+        # Overflow remains memory-only. Count the in-flight write in both bounds.
+        if self.writer and not self.writer.done() and self.writer.cancelling():
+            return
+        if (not key[3] or not hasattr(self.hass, "config") or key in self.pending
+                or len(self.pending) >= PENDING_COUNT
+                or self.pending_bytes + len(value[0]) > PENDING_BYTES):
+            return
+        self.pending[key] = (*value, int(time.time()))
+        self.pending_bytes += len(value[0])
+        if self.writer is None or self.writer.done():
+            self.writer = self.hass.async_create_background_task(
+                self._write_pending(), "mediarr-artwork-cache")
+
+    async def _write_pending(self):
+        try:
+            while self.pending:
+                key = next(iter(self.pending))
+                value = self.pending[key]
+                await self.disk(key, value)
+                self.pending_bytes -= len(value[0])
+                del self.pending[key]
+        finally:
+            self.pending.clear()
+            self.pending_bytes = 0
+
+    async def stop_writer(self):
+        # A concurrent foreground request may create another writer while
+        # cancellation is being awaited. Never clear that replacement queue.
+        writer = self.writer
+        # A task cancelled before first execution never reaches its finally.
+        self.pending.clear()
+        self.pending_bytes = 0
+        if writer and not writer.done():
+            writer.cancel()
+            await asyncio.gather(writer, return_exceptions=True)
+        if self.writer is writer:
+            self.writer = None
 
     async def disk(self, key, value=None):
         if not key[3] or not hasattr(self.hass, "config"):
             return None
-        async with self.disk_lock:
+        # Readers have separate SQLite connections and never queue behind
+        # the Python writer. A busy database is a best-effort miss.
+        started = time.monotonic()
+        async with self.read_slots if value is None else nullcontext():
             try:
                 return await self.hass.async_add_executor_job(
                     _disk, self.hass.config.path(".mediarr-artwork"), key, value
@@ -134,6 +181,10 @@ class Artwork:
             except (OSError, sqlite3.Error):
                 _LOGGER.debug("Artwork disk cache unavailable")
                 return None
+            finally:
+                _LOGGER.debug("Artwork %s cache_%s_ms=%.1f", key[2],
+                              "read" if value is None else "write",
+                              (time.monotonic()-started)*1000)
 
     async def load(self, key, get, *, background=False):
         if not background:
@@ -187,6 +238,7 @@ class Artwork:
                 else:
                     body, mime = value
                     age = 0
+                    self.persist(key, value)
                 item = (body, mime, '"' + hashlib.sha256(body).hexdigest() + '"')
                 self.cache[key] = (time.monotonic()-age, *item)
                 self.cache.move_to_end(key)
@@ -247,7 +299,6 @@ class Artwork:
                 elapsed = time.monotonic()-sent
                 _LOGGER.debug("Artwork %s before_plex_ms=%.1f plex_ms=%.1f background=%s",
                               key[2], (sent-start)*1000, elapsed*1000, background)
-            await self.disk(key, value)
             return value
 
     def schedule(self, sources, rows, scope, transport, current):

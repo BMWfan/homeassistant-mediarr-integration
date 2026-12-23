@@ -83,3 +83,14 @@ Unchanged landing selections are scheduled at most once per 15 minutes.
 Rotation advances on refresh and restarts with the integration. This is
 opportunistic preparation, not a bulk library download. Rollback restores
 the old limits and expiry on the same cache schema.
+
+### Cache timing
+
+Debug output for custom_components.mediarr.artwork includes cache_read_ms
+and cache_write_ms (including scheduling). before_plex_ms also includes
+coalescing, disk lookup and waiting for an upstream slot. It is not a
+measurement of slot contention alone. Responses use memory immediately.
+A single background writer persists up to 64 queued renditions or 8 MiB
+including the active write. Excess images stay memory-only. Unloading can
+drop queued writes. An already dispatched SQLite transaction may finish.
+A busy database can cause a cache miss. The on-disk schema is unchanged.

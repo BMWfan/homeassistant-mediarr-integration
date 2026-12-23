@@ -218,6 +218,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     domain_data.get("entries", {}).pop(entry.entry_id, None)
     if artwork := getattr(domain_data.get("library_client"), "artwork", None):
         artwork.stop()
+        await artwork.stop_writer()
     diagnostic = domain_data.get("artwork_diagnostic", {})
     if (task := diagnostic.get("task")) and not task.done():
         task.cancel()
