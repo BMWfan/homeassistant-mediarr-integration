@@ -15,7 +15,7 @@ import time
 import aiohttp
 from aiohttp import web
 
-from .artwork_policy import Capacity, Comparison, MAX_IMAGE, SIZES, resize
+from .artwork_policy import Capacity, Comparison, MAX_IMAGE, SIZES, resize, valid_rendition
 
 _LOGGER = logging.getLogger(__name__)
 PENDING_BYTES = 8 * 1024 * 1024
@@ -65,7 +65,7 @@ def _disk(directory, key, value=None):
                 "SELECT body, mime, created FROM images WHERE id=? AND created BETWEEN ? AND ? "
                 "AND length(body) BETWEEN 1 AND ?", (digest, now-REVISION_TTL+1, now, MAX_IMAGE)
             ).fetchone()
-            if row and row[1] in TYPES and _matches(*row[:2]):
+            if row and row[1] in TYPES and valid_rendition(*row[:2]):
                 return row
             return None
         db.execute("CREATE TABLE IF NOT EXISTS images "
@@ -263,6 +263,8 @@ class Artwork:
             if not scaled:
                 raise _error(404)
             body, mime = scaled, "image/jpeg"
+        elif not await self.hass.async_add_executor_job(valid_rendition, body, mime):
+            raise _error(404)
         ready = time.monotonic()
         metrics = ((received-start)*1000, (ready-start)*1000, size, len(body))
         _LOGGER.debug("Artwork %s %s fetch_ms=%.1f ready_ms=%.1f received=%d output=%d",

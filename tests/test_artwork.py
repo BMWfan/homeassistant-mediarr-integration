@@ -2,6 +2,7 @@
 import asyncio
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from io import BytesIO
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from aiohttp import web
+from PIL import Image
 from custom_components.mediarr import artwork as a
 from custom_components.mediarr import library as lib
 
@@ -29,7 +31,9 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         self.active = self.peak = self.wide = self.max_wide = 0
         self.status = 200
         self.mime = "image/jpeg"
-        self.body = b"\xff\xd8\xfffixture"
+        out = BytesIO()
+        Image.new("RGB", (8, 8), "blue").save(out, "JPEG")
+        self.body = self.good = out.getvalue()
         self.length = None
 
     @asynccontextmanager
@@ -86,8 +90,8 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(web.HTTPRequestEntityTooLarge):
                 await self.loader.load(self.key, self.get)
         self.assertEqual(len(self.calls), 1)
-        self.body = b"\xff\xd8\xffnew"
-        self.assertEqual((await self.loader.load((*self.key[:3],"b"*16), self.get))[0][0], b"\xff\xd8\xffnew")
+        self.body = self.good
+        self.assertEqual((await self.loader.load((*self.key[:3],"b"*16), self.get))[0][0], self.good)
         await self.loader.writer
         self.length = a.MAX_IMAGE+1
         with self.assertRaises(web.HTTPRequestEntityTooLarge):
@@ -95,8 +99,6 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_legacy_and_invalid_responses(self):
         self.status = 404
-        from io import BytesIO
-        from PIL import Image
         out = BytesIO()
         Image.new("RGB", (720, 1080), "blue").save(out, "JPEG")
         self.body = out.getvalue()
@@ -162,6 +164,23 @@ class ArtworkTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(web.HTTPNotFound):
             await self.loader.load(self.key, self.get)
         self.assertIsNone(await self.loader.disk(self.key))
+
+    async def test_truncated_rendition_is_not_cached(self):
+        self.body = self.good[:-20]
+        for _ in range(2):
+            with self.assertRaises(web.HTTPNotFound):
+                await self.loader.load(self.key, self.get)
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn(self.key, self.loader.cache)
+        self.assertIsNone(await self.loader.disk(self.key))
+
+    async def test_restart_discards_invalid_cached_image(self):
+        await self.loader.disk(self.key, (self.good[:-20], self.mime, int(a.time.time())))
+        cold = a.Artwork(self.hass, OrderedDict())
+        item, origin = await cold.load(self.key, self.get)
+        self.assertEqual((origin, item[:2]), ("plex", (self.good, self.mime)))
+        await cold.writer
+        self.assertEqual((await cold.disk(self.key))[:2], item[:2])
 
     async def test_disk_eviction(self):
         with patch.object(a, "DISK_BYTES", len(self.body)):

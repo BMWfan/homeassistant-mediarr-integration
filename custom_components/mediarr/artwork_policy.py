@@ -12,6 +12,20 @@ MAX_IMAGE = 5 * 1024 * 1024
 _DECODE = Lock()
 
 
+def valid_rendition(body, mime):
+    """Decode only on an executor. Preserve original bytes for clients and ETags."""
+    if not isinstance(body, bytes) or not 0 < len(body) <= MAX_IMAGE:
+        return False
+    try:
+        with _DECODE, Image.open(BytesIO(body), formats=("JPEG", "PNG", "WEBP", "GIF", "AVIF")) as image:
+            if Image.MIME.get(image.format) != mime or image.width * image.height > 16_000_000:
+                return False
+            image.load()
+            return True
+    except (OSError, KeyError, ValueError, SyntaxError, OverflowError, Image.DecompressionBombError):
+        return False
+
+
 def resize(body, kind):
     """Run on the HA executor. Never enlarge or crop a poster."""
     try:
