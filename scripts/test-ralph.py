@@ -164,7 +164,23 @@ def run(provider, model, approved=True, issue_mode=False):
         assert (root / "digits.txt").read_text() == "12"
 
 
+def check_recursive_launch() -> None:
+    for marker in ("ADF_RALPH_PASS", "ADF_CODEX_PASS"):
+        for value in ("", "1"):
+            result = subprocess.run(
+                ["bash", str(LAUNCHER), "--ralph", "--help"],
+                cwd=ROOT,
+                env={marker: value},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 2
+            assert result.stderr.strip() == "Recursive Ralph launch blocked"
+
+
 if __name__ == "__main__":
+    check_recursive_launch()
     run("codex", "codex_ephemeral", approved=False)
     for name in ("codex", "copilot", "claude"):
         run(name, "codex_ephemeral" if name == "codex" else name + "_fresh")
