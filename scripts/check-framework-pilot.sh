@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if (( $# )) && [[ "$1" != --native-session ]]; then
-  echo 'Expected --native-session or no arguments' >&2
+if (( $# )) && [[ "$1" != --native-session && "$1" != --ralph ]]; then
+  echo 'Expected --native-session, --ralph or no arguments' >&2
   exit 2
 fi
 # Reserve stdout for the native protocol, including during setup.
@@ -12,9 +12,9 @@ fi
 
 # Owner-approved revision; the RC version alone does not establish identity.
 set +x
-framework_commit_sha256=aa94f6dbf9cd6969a979596233d0c1647c0c05a188fd08a0ea7cd61bc69a2809
+framework_commit_sha256=31a333b8aa9e4d8d2df46a557ab09931ba626af079ccaad46e5819ddfd5aa7dc
 framework_version=0.3.0rc2
-guidance_sha256=5081ac9bed4bea6e540ee0fcab74c5f18d8b386a741ed5995aa0a597ac67dfea
+guidance_sha256=587523d95415bc7d55ac9e392eed5c67e69aa66d0a76c894307a0a63d910e2da
 python_version=3.14.8
 : "${FRAMEWORK_GIT_URL:?Set FRAMEWORK_GIT_URL to the approved HTTPS or local Git URL}"
 case "$FRAMEWORK_GIT_URL" in
@@ -158,9 +158,16 @@ fi
 echo "PASS: installed framework and bundled guidance identity"
 echo "PASS: correction, escaping-symlink control, objective evidence, and handover"
 
-# Only the verified central package handles native tasks. No provider dispatch.
+# Only the verified central package handles native tasks. Only --ralph dispatches providers.
 if (( $# )); then
+  module=native
+  if [[ "$1" == --ralph ]]; then module=runner; fi
   shift
   unset FRAMEWORK_GIT_URL FRAMEWORK_COMMIT
-  "$pilot_dir/venv/bin/python" -IB -m agentic_development_framework.native "$@" >&3 3>&-
+  if [[ "$module" == runner ]]; then
+    # Keep the operator's explicit provider choice and bind this checkout.
+    set -- --ralph-provider codex "$@" --root "$PWD" \
+      --speckit-skills docs/ralph/skills --protect AGENTS.md
+  fi
+  "$pilot_dir/venv/bin/python" -IB -m "agentic_development_framework.$module" "$@" >&3 3>&-
 fi
