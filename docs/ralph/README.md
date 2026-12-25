@@ -3,8 +3,9 @@
 Run from an isolated checkout after reviewing the project rules in AGENTS.md
 (the protected mission constitution), native CLI login, actual permissions,
 local configuration, approved paths and synthetic Python gates. No production
-access, hooks, nested launches, releases or automatic approval. Keep the
-existing native launcher for work inside a session.
+access, hooks, recursive launches, releases or automatic approval. Use the
+native launcher for small local edits. Only the assigned issue procedure
+below allows the top-level agent to launch Ralph from an active session.
 
 Use the same verified installation prerequisites as the native launcher.
 From the repository root inspect the central runner options with
@@ -57,8 +58,13 @@ bash scripts/check-framework-pilot.sh --ralph --ralph-cli "$(command -v codex)" 
   --state .specify/ralph/042/state.json --handover .specify/ralph/042/handover.json
 ```
 
-This example intentionally stops before dispatch until the authorized
-operator adds both `--authorize` and `--permissions-reviewed` after review.
+The user's explicit implementation request authorizes the top-level
+coordinator to start this issue run within the approved scope and budget.
+After checking host permissions, provider login, gates and limits, add
+`--authorize` and `--permissions-reviewed` to the example and run it
+directly. Monitor without concurrent edits. If blocked, report the missing
+prerequisite and stop. Never unset `ADF_RALPH_PASS` or `ADF_CODEX_PASS`.
+Workers cannot relaunch Ralph.
 Cover every task with gates. Omit `--cycle` and `--ralph-mission`.
 Each fresh session implements one ready task. The runner protects sibling
 spec.md and plan.md and owns tasks.md. Use a reviewed `--max-iterations`
