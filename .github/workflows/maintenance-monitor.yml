@@ -1,6 +1,9 @@
 name: Maintenance monitor (read-only)
 on:
   workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/maintenance-monitor.yml'
   schedule:
     - cron: '37 7 * * 1'
   push:
@@ -21,8 +24,24 @@ jobs:
         with:
           egress-policy: audit
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Git fetch follows repository renames; Actions remote uses does not.
+      # Do not reuse the original source repository slug; its Git redirect is intentional.
+      - name: Fetch reviewed shared monitor by immutable commit
+        shell: bash
+        env:
+          MONITOR_SOURCE_URL: https://github.com/BMWfan/Home-Assistant-Mail-And-Packages.git
+          MONITOR_SOURCE_SHA: e5f3a05d73d1539a1050d3fe21e854d28d4023c1
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          directory=.maintenance-monitor-source
+          test ! -e "$directory"
+          git init --quiet "$directory"
+          git -C "$directory" -c credential.helper= -c http.extraHeader= fetch --no-tags --depth=1 "$MONITOR_SOURCE_URL" "$MONITOR_SOURCE_SHA"
+          git -C "$directory" checkout --quiet --detach FETCH_HEAD
+          test "$(git -C "$directory" rev-parse HEAD)" = "$MONITOR_SOURCE_SHA"
       - name: Shared report-only monitor (reviewed immutable source)
-        uses: BMWfan/Home-Assistant-Mail-And-Packages/.github/actions/maintenance-monitor@e5f3a05d73d1539a1050d3fe21e854d28d4023c1
+        uses: ./.maintenance-monitor-source/.github/actions/maintenance-monitor
         with:
           config: .github/maintenance-monitor.yml
           token: ${{ github.token }}
