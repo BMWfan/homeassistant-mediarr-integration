@@ -14,24 +14,32 @@ import os
 import sys
 
 prompt = sys.stdin.read()
-assert "docs/ralph/skills/speckit-analyze/SKILL.md" in prompt
+issue_mode = "assigned issue owner/demo#42" in prompt
+if issue_mode:
+    assert "Keep existing digits" in prompt and "Issue: owner/demo#42" in prompt
+    assert "Run one full Spec Kit" not in prompt
+else:
+    assert "docs/ralph/skills/speckit-analyze/SKILL.md" in prompt
 assert "--ephemeral" in sys.argv or "--session-id" in sys.argv
 identity = sys.argv[sys.argv.index("--session-id") + 1] if "--session-id" in sys.argv else str(os.getpid())
 with Path(__file__).with_suffix(".log").open("a") as log:
     print(identity, file=log)
 first = "Task: T001" in prompt
-folder = Path("specs/001-first" if first else "specs/002-second")
-assert str(folder) in prompt
-(folder / "spec.md").write_text("Append the next digit")
-(folder / "plan.md").write_text("Check the output sequence")
-(folder / "tasks.md").write_text("- [x] T100 Append digit")
-(folder / "review.md").write_text("## Clarify\nLocal.\n## Analyze\nCovered.\n## Coherence\nConsistent.\n## Review\nChecks pending.\nOutcome: ready")
+if issue_mode:
+    assert ("Coordinator handover" in prompt) == (not first)
+else:
+    folder = Path("specs/001-first" if first else "specs/002-second")
+    assert str(folder) in prompt
+    (folder / "spec.md").write_text("Append the next digit")
+    (folder / "plan.md").write_text("Check the output sequence")
+    (folder / "tasks.md").write_text("- [x] T100 Append digit")
+    (folder / "review.md").write_text("## Clarify\nLocal.\n## Analyze\nCovered.\n## Coherence\nConsistent.\n## Review\nChecks pending.\nOutcome: ready")
 with Path("digits.txt").open("a") as out:
     out.write("1" if first else "2")
 """
 
 
-def run(provider, model, approved=True):
+def run(provider, model, approved=True, issue_mode=False):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         stub = base / provider
@@ -80,6 +88,20 @@ def run(provider, model, approved=True):
             "60",
             "--permissions-reviewed",
         ]
+        if issue_mode:
+            feature = root / "specs/042-counter"
+            feature.mkdir(parents=True)
+            (feature / "spec.md").write_text("Issue: owner/demo#42\nAppend 1 then 2.")
+            (feature / "plan.md").write_text(
+                "Keep existing digits and append one at a time."
+            )
+            (root / "outer.md").rename(feature / "tasks.md")
+            start = args.index("outer.md")
+            args[start : start + 3] = [
+                "specs/042-counter/tasks.md",
+                "--issue",
+                "owner/demo#42",
+            ]
         if provider != "codex":
             args.extend(["--ralph-provider", provider])
         if approved:
@@ -88,18 +110,18 @@ def run(provider, model, approved=True):
             ("T001", "001-first", "1"),
             ("T002", "002-second", "12"),
         ):
-            directory = root / "specs" / folder
-            directory.mkdir(parents=True)
-            for name in ("spec", "plan", "tasks", "review"):
-                (directory / (name + ".md")).touch()
+            if not issue_mode:
+                args.extend(["--cycle", f"{task}=specs/{folder}"])
+                directory = root / "specs" / folder
+                directory.mkdir(parents=True)
+                for name in ("spec", "plan", "tasks", "review"):
+                    (directory / (name + ".md")).touch()
             gate = task + ".py"
             (root / gate).write_text(
                 f"from pathlib import Path\nassert Path('digits.txt').read_text().startswith('{expected}')\n"
             )
             args.extend(
                 [
-                    "--cycle",
-                    f"{task}=specs/{folder}",
                     "--protect",
                     gate,
                     "--gate",
@@ -110,7 +132,11 @@ def run(provider, model, approved=True):
                             "protected_paths": [gate],
                             "task_ids": [task],
                             "target_paths": ["digits.txt"],
-                            "acceptance_paths": ["mission.md"],
+                            "acceptance_paths": [
+                                "specs/042-counter/spec.md"
+                                if issue_mode
+                                else "mission.md"
+                            ],
                         }
                     ),
                 ]
@@ -142,4 +168,9 @@ if __name__ == "__main__":
     run("codex", "codex_ephemeral", approved=False)
     for name in ("codex", "copilot", "claude"):
         run(name, "codex_ephemeral" if name == "codex" else name + "_fresh")
-        print("PASS", name, "synthetic two-cycle mission")
+        run(
+            name,
+            "codex_ephemeral" if name == "codex" else name + "_fresh",
+            issue_mode=True,
+        )
+        print("PASS", name, "milestone and assigned-issue modes")

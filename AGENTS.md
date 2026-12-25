@@ -56,3 +56,9 @@ Only an operator outside an existing coding session may start an explicitly
 approved [Ralph mission](docs/ralph/README.md). Codex is the default.
 Never start a nested agent or automatically dispatch work. Each session
 handles one milestone and retains all project review and release boundaries.
+
+## Explicit issue assignments
+
+For “Bearbeite Issue #42” or equivalent implementation requests, select the
+route using [the shared ADF skill](.agents/skills/adf/SKILL.md#assigned-github-issues).
+Issue creation alone is passive. See [the issue procedure](docs/ralph/README.md#assigned-issues).

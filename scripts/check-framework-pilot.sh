@@ -12,7 +12,7 @@ fi
 
 # Owner-approved revision; the RC version alone does not establish identity.
 set +x
-framework_commit_sha256=31a333b8aa9e4d8d2df46a557ab09931ba626af079ccaad46e5819ddfd5aa7dc
+framework_commit_sha256=18f59754a5dd67429e2431e164b1ba7597c9abf44fcdceac6ca3efd0570c62cc
 framework_version=0.3.0rc2
 guidance_sha256=587523d95415bc7d55ac9e392eed5c67e69aa66d0a76c894307a0a63d910e2da
 python_version=3.14.8
