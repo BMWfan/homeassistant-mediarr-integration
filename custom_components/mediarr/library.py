@@ -19,6 +19,7 @@ from homeassistant.components.http import HomeAssistantView, KEY_HASS
 from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
+from .artwork import Artwork
 from .media_details import DOMAIN, MediaDetailsError, public_details, ws_schema
 from .server.plex import _resolve_connection_config
 from .snapshot_cache import SnapshotCache, source_scope, MAX_STALE_SECONDS
@@ -176,6 +177,19 @@ def queue_state(records):
     return result
 
 
+def image_transport(hass, source):
+    def get_image(route, **kwargs):
+        return async_get_clientsession(hass).get(
+            source["url"] + route,
+            headers={"X-Plex-Token": source["token"]},
+            allow_redirects=False,
+            ssl=source.get("verify_ssl", True),
+            timeout=aiohttp.ClientTimeout(total=12),
+            **kwargs,
+        )
+    return get_image
+
+
 class LibraryClient:
     def __init__(self, hass):
         self.hass = hass
@@ -184,6 +198,8 @@ class LibraryClient:
         self.cached = None
         self.cached_at = 0
         self.image_urls = {}
+        self.image_cache = OrderedDict()
+        self.artwork = Artwork(hass, self.image_cache)
 
     async def get(self, source, path, **params):
         if not hasattr(self, "_http_cache"):
@@ -286,7 +302,14 @@ class LibraryClient:
     async def _fetch_snapshot(self, sources, previous=None, force=False):
         token = _FORCE_LIBRARY_HTTP.set(force)
         try:
-            return await self._collect_snapshot(sources, previous, force)
+            result = await self._collect_snapshot(sources, previous, force)
+            if result["complete"] and hasattr(self, "artwork"):
+                self.artwork.schedule(
+                    sources, result["groups"]["plex"], source_scope,
+                    lambda source: image_transport(self.hass, source),
+                    lambda: configured_sources(self.hass) == sources,
+                )
+            return result
         finally:
             _FORCE_LIBRARY_HTTP.reset(token)
 
@@ -511,43 +534,19 @@ class LibraryImageView(HomeAssistantView):
         version = request.query.get("v", "")
         version = version if re.fullmatch(r"[0-9a-f]{16}", version) else ""
         key = (source_scope([source]), rating_key, image_type, version)
-        cached = client.image_cache.get(key)
         ttl = 24 * 3600 if version else 300
-        def image_response(body, content_type, etag):
-            headers = {"Cache-Control": f"private, max-age={ttl}", "ETag": etag, "Vary": "Authorization, Cookie"}
-            if request.headers.get("If-None-Match") == etag:
-                return web.Response(status=304, headers=headers)
-            return web.Response(body=body, content_type=content_type, headers=headers)
-        if cached and time.monotonic()-cached[0] < ttl:
-            client.image_cache.move_to_end(key)
-            return image_response(cached[1], cached[2], cached[3])
-        try:
-            async with async_get_clientsession(hass).get(
-                source["url"] + f"/library/metadata/{rating_key}/{image_type}",
-                headers={"X-Plex-Token": source["token"]},
-                allow_redirects=False,
-                ssl=None if source.get("verify_ssl", True) else False,
-                timeout=aiohttp.ClientTimeout(total=12),
-            ) as response:
-                if response.status != 200 or not response.content_type.startswith(
-                    "image/"
-                ):
-                    raise web.HTTPNotFound(headers={"Cache-Control": "no-store"})
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > 5 * 1024 * 1024:
-                        raise web.HTTPRequestEntityTooLarge(
-                            max_size=5 * 1024 * 1024, actual_size=len(body)
-                        )
-                body = bytes(body)
-                etag = '"' + hashlib.sha256(body).hexdigest() + '"'
-                client.image_cache[key] = (time.monotonic(), body, response.content_type, etag)
-                while len(client.image_cache) > 256 or sum(len(row[1]) for row in client.image_cache.values()) > 32 * 1024 * 1024:
-                    client.image_cache.popitem(last=False)
-                return image_response(body, response.content_type, etag)
-        except (aiohttp.ClientError, TimeoutError):
-            raise web.HTTPBadGateway(headers={"Cache-Control": "no-store"}) from None
+        if not hasattr(client, "artwork"):
+            client.artwork = Artwork(hass, client.image_cache)
+
+        start = time.monotonic()
+        (body, mime, etag), origin = await client.artwork.load(key, image_transport(hass, source))
+        elapsed = (time.monotonic() - start) * 1000
+        headers = {"Cache-Control": f"private, max-age={ttl}", "ETag": etag,
+                   "Vary": "Authorization, Cookie",
+                   "Server-Timing": f"mediarr_{origin};dur={elapsed:.1f}"}
+        if request.headers.get("If-None-Match") == etag:
+            return web.Response(status=304, headers=headers)
+        return web.Response(body=body, content_type=mime, headers=headers)
 
 
 @websocket_api.websocket_command(
@@ -574,6 +573,19 @@ async def websocket_library(hass, connection, msg):
     client = hass.data[DOMAIN]["library_client"]
     try:
         snapshot = await client.snapshot(msg.get("refresh", False), msg.get("snapshot_id"))
+        if (page == 1 and getattr(connection.user, "is_admin", False)
+                and hasattr(client, "artwork")):
+            artwork = client.artwork
+            sources = configured_sources(hass)
+            snapshot = {**snapshot, "cache": {**snapshot["cache"], "artwork": {
+                "limit": artwork.slots.limit,
+                "measurements": [
+                    {"source": index, "kind": kind, **profile.summary()}
+                    for index, source in enumerate(sources)
+                    for kind in ("thumb", "art")
+                    if (profile := artwork.profiles.get((source_scope([source]), kind)))
+                ],
+            }}}
         if page == 1 and msg.get("since_revision") == snapshot["revision"]:
             connection.send_result(msg["id"], {"unchanged": True, "groups": {}, "page": 1, "total_pages": 1,
                 "complete": snapshot["complete"], "errors": snapshot["errors"], "revision": snapshot["revision"], "cache": snapshot["cache"]})

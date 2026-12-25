@@ -10,6 +10,7 @@ from homeassistant.data_entry_flow import UnknownFlow
 from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
+from .artwork_benchmark import setup as setup_artwork_diagnostic
 from .config_helpers import get_entry_config
 from .media_details import async_setup_metadata
 from .services.seer_requests import (
@@ -131,6 +132,7 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
     """Set up the Mediarr component."""
     _ensure_plex_auth_callback_view(hass)
     async_setup_metadata(hass)
+    setup_artwork_diagnostic(hass)
 
     if DOMAIN not in config:
         return True
@@ -171,6 +173,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Mediarr from a config entry."""
     _ensure_plex_auth_callback_view(hass)
     async_setup_metadata(hass)
+    setup_artwork_diagnostic(hass)
     domain_data = _ensure_domain_data(hass)
     entry_config = get_entry_config(entry)
     domain_data["entries"][entry.entry_id] = entry_config
@@ -213,6 +216,13 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         return True
 
     domain_data.get("entries", {}).pop(entry.entry_id, None)
+    if artwork := getattr(domain_data.get("library_client"), "artwork", None):
+        artwork.stop()
+        await artwork.stop_writer()
+    diagnostic = domain_data.get("artwork_diagnostic", {})
+    if (task := diagnostic.get("task")) and not task.done():
+        task.cancel()
+        diagnostic["report"]["status"] = "cancelled"
 
     if (
         not _any_entry_uses(domain_data, "seer")
