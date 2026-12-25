@@ -50,12 +50,14 @@ release; each requires explicit user approval after testing.
 
 Changes exclusively to development methodology, agent instructions, internal documentation, or development-only tooling may merge **without a developer prerelease** if they do not modify runtime or shipped artifacts, dependencies, configuration, CI/release workflows, or deployment behavior. Classify based on the complete diff, not the PR label. Applicable repository instructions, independent AI review, passing relevant CI and explicit owner merge approval remain mandatory. Functional or release-affecting changes retain the prerelease-first policy. This exception never authorizes an automatic release, bypass of branch protection, or deployment. If a push-to-default-branch workflow could publish a release, verify and prevent that side effect before merging; otherwise keep the PR open.
 
-## Operator-launched Ralph missions
+## Ralph missions
 
-Only an operator outside an existing coding session may start an explicitly
-approved [Ralph mission](docs/ralph/README.md). Codex is the default.
-Never start a nested agent or automatically dispatch work. Each session
-handles one milestone and retains all project review and release boundaries.
+For an explicit issue implementation request, the top-level coordinator
+must launch the [verified runner](docs/ralph/README.md#assigned-issues)
+when the ADF procedure selects Ralph and all checks permit it. Other missions
+require a separately authorized operator launch outside the coding session.
+Codex is the default. Workers never launch agents. Preserve all project
+review, publication and release boundaries.
 
 ## Explicit issue assignments
 

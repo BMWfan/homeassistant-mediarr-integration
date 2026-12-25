@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
+
+if [[ ${1-} == --ralph && ( -n ${ADF_RALPH_PASS+x} || -n ${ADF_CODEX_PASS+x} ) ]]; then
+  echo 'Recursive Ralph launch blocked' >&2
+  exit 2
+fi
 cd "$(dirname "$0")/.."
 if (( $# )) && [[ "$1" != --native-session && "$1" != --ralph ]]; then
   echo 'Expected --native-session, --ralph or no arguments' >&2
@@ -12,7 +17,7 @@ fi
 
 # Owner-approved revision; the RC version alone does not establish identity.
 set +x
-framework_commit_sha256=18f59754a5dd67429e2431e164b1ba7597c9abf44fcdceac6ca3efd0570c62cc
+framework_commit_sha256=5e234c6fc2db536464be2a1c19984efc4d868bcfb7b3d08782370b465eb0478b
 framework_version=0.3.0rc2
 guidance_sha256=587523d95415bc7d55ac9e392eed5c67e69aa66d0a76c894307a0a63d910e2da
 python_version=3.14.8
