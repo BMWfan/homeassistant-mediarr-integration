@@ -5,7 +5,9 @@ description: Guide repository implementation tasks with the pinned Agentic Devel
 
 Read AGENTS.md, the active task and the acceptance checks. Use the existing
 session and its actual permissions. Prefer the native runner for bounded edits.
-Do not start a nested agent. Do not copy the framework into application code.
+Only the top-level coordinator may start Ralph for an assigned issue as
+described below. Never launch other nested agents or copy framework code
+into application code.
 
 1. Locate the project's verified launcher in scripts/check-framework.sh or
    scripts/check-framework-pilot.sh. Use the documented private source and pin.
@@ -68,10 +70,17 @@ label, comment, link, status query or review request alone starts no work.
    unresolved decisions before implementation. Stop and replan on scope drift.
 4. Prepare the verified runner with `--issue 'owner/repo#42'`, the feature's
    `--tasks`, approved targets, independent gates and fresh state and handover
-   paths. Follow the project Ralph guide. Only an authorized external operator
-   can dispatch after actual permission and budget review. In an existing
-   session prepare the concrete launch command and report the pending handoff.
-   Never nest sessions or silently replace fresh passes with a chat loop.
+   paths. The user's explicit implementation request authorizes the top-level
+   coordinator to start this issue run within the approved scope and budget.
+   Verify the trusted checkout, provider login, CLI, local configuration,
+   actual host permissions and bounded runtime and iterations. If allowed,
+   launch the verified runner yourself per the project Ralph guide with
+   `--authorize` and `--permissions-reviewed` after review. No manual start
+   is needed. Monitor the result without concurrent edits. Each pass gets
+   fresh context. Workers must never relaunch Ralph, even if they see the
+   assignment. Never clear pass markers or bypass host restrictions. On a
+   missing prerequisite, block or interruption, report the reason and stop.
+   Do not automatically resume or simulate fresh sessions in chat.
 5. Check final tests, coherence and independent review. Report evidence against
    the original issue. Comments, push, PR, merge, issue closure, release and
    deployment each retain their existing authorization requirements.

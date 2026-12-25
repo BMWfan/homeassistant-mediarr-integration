@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "distribution": "agentic-development-methodology",
-  "version": "1.1.0-consumer-review-2",
+  "version": "1.1.0-consumer-review-3",
   "capability": "instruction-only",
   "provenance": {
     "type": "owner-reviewed-framework-methodology",
@@ -16,6 +16,6 @@
     ]
   },
   "files": {
-    "instructions.txt": "42ef2c1b444d81a900327ef054efbe46823d52f49737a39cdc43111bb032cb57"
+    "instructions.txt": "b4cbf9a8b69b597204566b12edb5d73dd439f0a31ecc1e5f564c0819d6f170ee"
   }
 }
