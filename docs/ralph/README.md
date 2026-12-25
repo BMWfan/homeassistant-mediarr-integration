@@ -39,3 +39,28 @@ Run `python3 -IB scripts/test-ralph.py` with the same installation prerequisites
 to check all three adapters and rejection of missing authorization using local
 CLI substitutes. No model access is exercised. Include each target via
 `--context` and each Python gate via `--protect`.
+
+## Assigned issues
+
+Follow the [ADF assignment procedure](../../.agents/skills/adf/SKILL.md#assigned-github-issues).
+No watcher runs when an issue is created. For an explicitly assigned feature
+prepare the spec, plan, tasks and coverage review once. Use a single exact
+line `Issue: owner/repo#42` in spec.md with the verified repository and issue.
+The example identity below is a placeholder. Use the private source setup
+above and supply the actual approved gates, targets and CLI path.
+
+```bash
+bash scripts/check-framework-pilot.sh --ralph --ralph-cli "$(command -v codex)" \
+  --issue 'owner/repo#42' --tasks specs/042-feature/tasks.md \
+  --context src/example.py --protect tests/check.py \
+  --gate '{"name":"example","argv":["@python","tests/check.py"],"protected_paths":["tests/check.py"],"task_ids":["T001"],"target_paths":["src/example.py"],"acceptance_paths":["specs/042-feature/spec.md"]}' \
+  --state .specify/ralph/042/state.json --handover .specify/ralph/042/handover.json
+```
+
+This example intentionally stops before dispatch until the authorized
+operator adds both `--authorize` and `--permissions-reviewed` after review.
+Cover every task with gates. Omit `--cycle` and `--ralph-mission`.
+Each fresh session implements one ready task. The runner protects sibling
+spec.md and plan.md and owns tasks.md. Use a reviewed `--max-iterations`
+between 1 and 32 (default 3) within the actual budget. Stop for unresolved
+decisions and replan changed requirements. Keep review and merge separate.
