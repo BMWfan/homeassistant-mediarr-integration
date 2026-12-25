@@ -82,8 +82,9 @@ reproduced defect, or concrete contrary evidence.
 
 ## Boundaries and continuity
 
-Do not run optional framework hooks, automatic approvals, Ralph, or unrestricted
-tool flags. External writes, remotes, and publication require explicit owner
+Do not run optional framework hooks, automatic approvals, or unrestricted
+tool flags. Ralph requires a separately approved operator launch outside an
+existing session. Never start a nested agent. External writes, remotes, and publication require explicit owner
 authorization. Do not dispatch agent workflows
 without explicit owner authorization and permission review. A workflow or
 instruction is not an authorization. Keep optional automation disabled unless
