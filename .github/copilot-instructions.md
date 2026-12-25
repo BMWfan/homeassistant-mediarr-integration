@@ -83,8 +83,11 @@ reproduced defect, or concrete contrary evidence.
 ## Boundaries and continuity
 
 Do not run optional framework hooks, automatic approvals, or unrestricted
-tool flags. Ralph requires a separately approved operator launch outside an
-existing session. Never start a nested agent. External writes, remotes, and publication require explicit owner
+tool flags. For an explicit issue assignment follow AGENTS.md and the ADF
+skill. The top-level coordinator launches the verified issue runner when
+selected and permitted after review. Workers never launch agents. Other
+missions require a separate operator launch outside the coding session.
+External writes, remotes, and publication require explicit owner
 authorization. Do not dispatch agent workflows
 without explicit owner authorization and permission review. A workflow or
 instruction is not an authorization. Keep optional automation disabled unless
