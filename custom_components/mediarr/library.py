@@ -20,6 +20,7 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .artwork import Artwork
+from .plex_pages import plex_records
 from .media_details import DOMAIN, MediaDetailsError, public_details, ws_schema
 from .server.plex import _resolve_connection_config
 from .snapshot_cache import SnapshotCache, source_scope, MAX_STALE_SECONDS
@@ -294,6 +295,15 @@ class LibraryClient:
         if groups != cache.data["groups"]:
             cache.replace_groups(groups)
 
+    async def warm_library(self):
+        """Share the normal scoped cache and single flight with the first card."""
+        if any(s["provider"] == "plex" for s in configured_sources(self.hass)):
+            try:
+                await self.snapshot()
+            except MediaDetailsError:
+                # The foreground read reports provider failures and can retry.
+                return
+
     async def snapshot(self, refresh=False, snapshot_id=None):
         if not hasattr(self, "_snapshot_cache"):
             self._snapshot_cache = SnapshotCache(self.hass, self._fetch_snapshot)
@@ -353,40 +363,13 @@ class LibraryClient:
                         key = str(section.get("key", ""))
                         if not key.isdigit():
                             continue
-                        start = 0
                         section_items = []
-                        while True:
-                            container = (
-                                await self.get(
-                                    source,
-                                    f"/library/sections/{key}/all",
-                                    includeGuids=1,
-                                    **{
-                                        "X-Plex-Container-Start": start,
-                                        "X-Plex-Container-Size": 100,
-                                    },
-                                )
-                            ).get("MediaContainer", {})
-                            records = container.get("Metadata", [])
-                            for raw in records:
-                                item = plex_item(raw)
-                                if item["key"].isdigit():
-                                    item["_image_source"] = index
-                                groups["plex"].append(item)
-                                section_items.append(item)
-                            start += len(records)
-                            total = int(
-                                container.get(
-                                    "totalSize", container.get("size", start)
-                                )
-                            )
-                            if start >= total:
-                                break
-                            if not records:
-                                raise MediaDetailsError(
-                                    "library_incomplete",
-                                    "Plex returned an incomplete library page.",
-                                )
+                        for raw in await plex_records(self.get, source, key):
+                            item = plex_item(raw)
+                            if item["key"].isdigit():
+                                item["_image_source"] = index
+                            groups["plex"].append(item)
+                            section_items.append(item)
                         if section.get("type") == "show":
                             try:
                                 progress = await section_episode_progress(
@@ -652,6 +635,13 @@ def async_setup_library(hass):
     if hass.data[DOMAIN].get("library_client"):
         return
     hass.data[DOMAIN]["library_client"] = LibraryClient(hass)
+    from homeassistant.helpers.start import async_at_started
+
+    async def start_library(instance):
+        client = instance.data[DOMAIN]["library_client"]
+        instance.async_create_background_task(client.warm_library(), "mediarr-library-start")
+
+    async_at_started(hass, start_library)
     websocket_api.async_register_command(hass, websocket_library)
     hass.http.register_view(LibraryImageView)
     from .collections import websocket_collections
