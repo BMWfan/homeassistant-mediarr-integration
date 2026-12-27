@@ -49,6 +49,21 @@ class LibraryStart(unittest.IsolatedAsyncioTestCase):
             await client.warm_library()
             client.snapshot.assert_awaited_once_with()
 
+    async def test_failed_page_drains_siblings_before_reporting_failure(self):
+        finished = []
+
+        async def get(source, path, **params):
+            offset = params["X-Plex-Container-Start"]
+            if offset == 100:
+                raise TimeoutError("synthetic page timeout")
+            await asyncio.sleep(.01 if offset == 300 else 0)
+            finished.append(offset)
+            return {"MediaContainer": {"totalSize": 600, "Metadata": list(range(100))}}
+
+        with self.assertRaises(TimeoutError):
+            await m.plex_records(get, {}, "1")
+        self.assertCountEqual(finished, [0, 200, 300])
+
     async def test_invalid_page_rejected(self):
         for bad in [{"offset": 1}, {"totalSize": "unknown"}, {"Metadata": None}]:
             with self.assertRaises(m.MediaDetailsError):

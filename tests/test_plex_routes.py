@@ -57,6 +57,22 @@ class Routes(unittest.IsolatedAsyncioTestCase):
                               headers={}, ssl=True, allow_redirects=False) as response:
             return response.status
 
+    async def test_recovered_lan_requires_a_fresh_identity_match(self):
+        with patch.object(p, "now", return_value=100) as clock:
+            self.failed[LAN] = 503
+            await self.read()
+            self.assertEqual(self.calls, [LAN, DIRECT])
+            self.failed.clear()
+            self.foreign.add(LAN)
+            clock.return_value += 61
+            await self.read()
+            self.assertEqual(self.calls, [LAN, DIRECT, DIRECT])
+            self.foreign.clear()
+            clock.return_value += 61
+            await self.read()
+            self.assertEqual(self.calls[-1], LAN)
+            self.assertEqual(p.route_status(self.hass, SOURCE), {"route": "lan", "switches": 1})
+
     async def test_order_and_recovery(self):
         with patch.object(p, "now", return_value=100) as clock:
             self.failed.update({LAN: 0, DIRECT: 503})
