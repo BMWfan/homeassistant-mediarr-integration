@@ -1,0 +1,80 @@
+name: ADF pin verification
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, converted_to_draft, edited]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: >-
+      github.repository_id == '1202142614' && github.repository_owner_id == '5577540' &&
+      github.event.pull_request.head.repo.id == 1202142614 && github.base_ref == 'main' &&
+      ((github.head_ref == 'feature/adf-isolated-ci' && github.event.pull_request.user.id == 5577540 &&
+      github.actor_id == '5577540') ||
+      (github.head_ref == 'adf/update-0cca8228aab60c9422c0' &&
+      github.event.pull_request.user.type == 'Bot' &&
+      github.event.pull_request.draft == true))
+    runs-on: adf-${{ github.run_id }}-${{ github.run_attempt }}
+    timeout-minutes: 5
+    steps:
+      - name: Verify the exact launcher update without a checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          python3 -IB - <<'PY'
+          import base64, json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          def require(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def pin(source):
+              values = {
+                  "framework_commit_sha256": ("5e234c6fc2db536464be2a1c19984efc4d868bcfb7b3d08782370b465eb0478b", "0cca8228aab60c9422c0e02a1a5497dcec2329cefa9bb546b308d8b44ab456c4"),
+                  "framework_version": ("0.3.0rc2", "0.3.0rc3"),
+                  "guidance_sha256": ("587523d95415bc7d55ac9e392eed5c67e69aa66d0a76c894307a0a63d910e2da", "587523d95415bc7d55ac9e392eed5c67e69aa66d0a76c894307a0a63d910e2da"),
+              }
+              for key, (old, new) in values.items():
+                  rule = rb"^" + key.encode() + rb"=(.*)$"
+                  require(re.findall(rule, source, re.M) == [old.encode()], "Unexpected base pin")
+                  source = re.sub(rule, f"{key}={new}".encode(), source, flags=re.M)
+              return source
+
+          pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())["pull_request"]
+          base, head = pr["base"]["sha"], pr["head"]["sha"]
+          require(all(re.fullmatch("[a-f0-9]{40}", x) for x in (base, head)), "Invalid refs")
+          require(os.getuid() != 0 and not Path("/run/docker.sock").exists(), "Unsafe runner")
+          auth = base64.b64encode(("x-access-token:" + os.environ.pop("TOKEN")).encode()).decode()
+          with tempfile.TemporaryDirectory() as root:
+              os.chdir(root)
+              git("init", "--bare", "--quiet")
+              os.environ["GIT_CONFIG_COUNT"] = "1"
+              os.environ["GIT_CONFIG_KEY_0"] = "http.https://github.com/.extraheader"
+              os.environ["GIT_CONFIG_VALUE_0"] = "Authorization: Basic " + auth
+              git("remote", "add", "origin", "https://github.com/BMWfan/homeassistant-mediarr-integration.git")
+              git("fetch", "--quiet", "--no-tags", "--depth=1", "--filter=blob:none",
+                  "origin", base, head)
+              # Fetch only the launcher blobs, never check out or execute PR code.
+              path = "scripts/check-framework-pilot.sh"
+              def blob(ref):
+                  return git("show", ref + ":" + path)
+              expected = pin(blob(base))
+              changed = git("diff-tree", "--no-renames", "--name-only", "-r", "-z", base, head)
+              if pr["head"]["ref"] == "feature/adf-isolated-ci":
+                  require(all(p.startswith(b".github/workflows/") for p in changed[:-1].split(b"\0")),
+                          "CI PR contains unrelated files")
+                  require(expected != blob(head), "Self-test did not change pin")
+                  subprocess.run(["bash", "-n"], input=expected, check=True)
+                  print("Owner CI rehearsal passed for the exact RC.3 replacement")
+              else:
+                  require(changed == path.encode() + b"\0", "Only the launcher may change")
+                  modes = [git("ls-tree", ref, path).split()[0] for ref in (base, head)]
+                  require(modes[0] == modes[1] and modes[0] in (b"100644", b"100755"), "Mode drift")
+                  require(blob(head) == expected, "Unexpected launcher content")
+                  print("Exact RC.3 pin and file scope verified. Human review required.")
+          PY
