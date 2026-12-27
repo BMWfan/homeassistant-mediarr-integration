@@ -19,11 +19,11 @@ jobs:
       github.triggering_actor == 'BMWfan' && github.run_attempt == '1' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
       (github.ref == 'refs/heads/main' && github.event.issue.user.id == 5577540 &&
-      !github.event.issue.pull_request && !github.event.issue.performed_via_github_app &&
-      ((github.event_name == 'issues' && (startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '@claude'))) ||
+      !github.event.issue.pull_request &&
+      ((github.event_name == 'issues' && !github.event.issue.performed_via_github_app && (startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '@claude'))) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
       !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '@claude'))))))
-    runs-on: [self-hosted, Linux, X64, vps, rootless]
+    runs-on: [issue-actions]
     timeout-minutes: 22
     steps:
       - name: Verify the local endpoint or submit the owner event
