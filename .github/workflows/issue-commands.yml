@@ -97,7 +97,6 @@ jobs:
               finally:
                   conn.close()
 
-          acknowledge()
           with socket.socket(socket.AF_UNIX) as client:
               client.settimeout(1200)
               client.connect("/opt/gh-issue-actions/request.sock")
@@ -111,6 +110,7 @@ jobs:
                   event = json.loads(response)
                   if event["phase"] not in ("start", "finish"):
                       raise ValueError("Unexpected status phase")
+                  first_start = event["phase"] == "start" and previous is None
                   try:
                       previous = publish(event["body"], previous)
                   except RuntimeError:
@@ -118,6 +118,8 @@ jobs:
                           raise
                       previous = publish(event["body"], None)
                   client.sendall(b"posted\n")
+                  if first_start:
+                      acknowledge()
               if response not in {"preflight-ok", "review-ready", "ignored"}:
                   raise SystemExit("Local command failed. Check the issue and private host status.")
               print(response)
