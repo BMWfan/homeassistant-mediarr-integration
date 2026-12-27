@@ -20,9 +20,9 @@ jobs:
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
       (github.ref == 'refs/heads/main' && github.event.issue.user.id == 5577540 &&
       !github.event.issue.pull_request &&
-      ((github.event_name == 'issues' && !github.event.issue.performed_via_github_app && (startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '@claude'))) ||
+      ((github.event_name == 'issues' && !github.event.issue.performed_via_github_app && (startsWith(github.event.issue.title, '/codex') || startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '/claude') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '/codex') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '/claude') || startsWith(github.event.issue.body, '@claude'))) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
-      !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '@claude'))))))
+      !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '/codex') || startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '/claude') || startsWith(github.event.comment.body, '@claude'))))))
     permissions:
       issues: write
     runs-on: [issue-actions]
@@ -76,6 +76,28 @@ jobs:
               finally:
                   conn.close()
 
+          def acknowledge():
+              # Show that the command was picked up. A missing reaction must not stop it.
+              if issue <= 0:
+                  return
+              target = f"comments/{request[3]}" if request[3] else str(issue)
+              conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  conn.request("POST", f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/{target}/reactions",
+                               body=json.dumps({"content": "eyes"}), headers={
+                                   "Authorization": "Bearer " + os.environ["STATUS_TOKEN"],
+                                   "Content-Type": "application/json",
+                                   "User-Agent": "local-issue-status",
+                               })
+                  status = conn.getresponse().status
+                  if status not in (200, 201):
+                      print(f"Reaction HTTP {status}")
+              except (OSError, http.client.HTTPException) as error:
+                  print(f"Reaction failed: {type(error).__name__}")
+              finally:
+                  conn.close()
+
+          acknowledge()
           with socket.socket(socket.AF_UNIX) as client:
               client.settimeout(1200)
               client.connect("/opt/gh-issue-actions/request.sock")
