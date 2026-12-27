@@ -23,12 +23,15 @@ jobs:
       ((github.event_name == 'issues' && !github.event.issue.performed_via_github_app && (startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '@claude'))) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
       !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '@claude'))))))
+    permissions:
+      issues: write
     runs-on: [issue-actions]
     timeout-minutes: 22
     steps:
       - name: Verify the local endpoint or submit the owner event
         shell: bash
         env:
+          STATUS_TOKEN: ${{ (github.event_name == 'issues' || github.event_name == 'issue_comment') && github.token || '' }}
           ISSUE_NUMBER: ${{ github.event.issue.number || 0 }}
           REQUEST_ID: ${{ github.event.comment.id || 0 }}
         run: |
@@ -36,16 +39,64 @@ jobs:
           test "$(id -u)" != 0
           test ! -w /var/run/docker.sock
           python3 -I - <<'PY'
-          import json, os, socket
+          import http.client
+          import json
+          import os
+          import socket
+
           keys = ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "ISSUE_NUMBER", "REQUEST_ID")
           request = [int(os.environ[k]) for k in keys]
+          issue = request[2]
+
+          def publish(message, previous):
+              if issue <= 0 or os.environ["GITHUB_EVENT_NAME"] not in ("issues", "issue_comment"):
+                  raise ValueError("Unexpected status event")
+              if type(message) is not str or not 1 <= len(message) <= 6000:
+                  raise ValueError("Invalid status")
+              path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/"
+              path += f"comments/{previous}" if previous else f"{issue}/comments"
+              headers = {
+                  "Authorization": "Bearer " + os.environ["STATUS_TOKEN"],
+                  "Content-Type": "application/json",
+                  "User-Agent": "local-issue-status",
+              }
+              conn = http.client.HTTPSConnection("api.github.com", timeout=15)
+              try:
+                  conn.request("PATCH" if previous else "POST", path,
+                               body=json.dumps({"body": message}), headers=headers)
+                  response = conn.getresponse()
+                  if response.status not in (200, 201):
+                      raise RuntimeError(f"GitHub status HTTP {response.status}")
+                  comment = json.load(response)
+                  if comment["user"]["login"] != "github-actions[bot]":
+                      raise ValueError("Unexpected comment author")
+                  if type(comment["id"]) is not int or comment["id"] <= 0:
+                      raise ValueError("Unexpected comment ID")
+                  return comment["id"]
+              finally:
+                  conn.close()
+
           with socket.socket(socket.AF_UNIX) as client:
               client.settimeout(1200)
               client.connect("/opt/gh-issue-actions/request.sock")
-              client.sendall(json.dumps(request).encode() + b"\n")
-              response = client.makefile("rb").readline(128).decode().strip()
-          if response not in {"preflight-ok", "review-ready", "ignored"}:
-              raise SystemExit("Local command failed. Check the private host status.")
-          print(response)
+              client.sendall(b"status-v2 " + json.dumps(request).encode() + b"\n")
+              stream = client.makefile("rb")
+              previous = None
+              for _ in range(3):
+                  response = stream.readline(32768).decode().strip()
+                  if response in {"preflight-ok", "review-ready", "ignored", "blocked"}:
+                      break
+                  event = json.loads(response)
+                  if event["phase"] not in ("start", "finish"):
+                      raise ValueError("Unexpected status phase")
+                  try:
+                      previous = publish(event["body"], previous)
+                  except RuntimeError:
+                      if not previous:
+                          raise
+                      previous = publish(event["body"], None)
+                  client.sendall(b"posted\n")
+              if response not in {"preflight-ok", "review-ready", "ignored"}:
+                  raise SystemExit("Local command failed. Check the issue and private host status.")
+              print(response)
           PY
-
