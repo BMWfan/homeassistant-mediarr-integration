@@ -1,0 +1,51 @@
+name: Owner issue commands
+on:
+  issues:
+    types: [opened]
+  issue_comment:
+    types: [created]
+  push:
+    branches: [feature/issue-commands]
+    paths: [.github/workflows/issue-commands.yml]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  command:
+    if: >-
+      github.repository_id == '1202142614' && github.repository_owner_id == '5577540' &&
+      github.actor_id == '5577540' && github.actor == 'BMWfan' &&
+      github.triggering_actor == 'BMWfan' && github.run_attempt == '1' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
+      (github.ref == 'refs/heads/main' && github.event.issue.user.id == 5577540 &&
+      !github.event.issue.pull_request && !github.event.issue.performed_via_github_app &&
+      ((github.event_name == 'issues' && (startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '@claude'))) ||
+      (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
+      !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '@claude'))))))
+    runs-on: [self-hosted, Linux, X64, vps, rootless]
+    timeout-minutes: 22
+    steps:
+      - name: Verify the local endpoint or submit the owner event
+        shell: bash
+        env:
+          ISSUE_NUMBER: ${{ github.event.issue.number || 0 }}
+          REQUEST_ID: ${{ github.event.comment.id || 0 }}
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          test ! -w /var/run/docker.sock
+          python3 -I - <<'PY'
+          import json, os, socket
+          keys = ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "ISSUE_NUMBER", "REQUEST_ID")
+          request = [int(os.environ[k]) for k in keys]
+          with socket.socket(socket.AF_UNIX) as client:
+              client.settimeout(1200)
+              client.connect("/opt/gh-issue-actions/request.sock")
+              client.sendall(json.dumps(request).encode() + b"\n")
+              response = client.makefile("rb").readline(128).decode().strip()
+          if response not in {"preflight-ok", "review-ready", "ignored"}:
+              raise SystemExit("Local command failed. Check the private host status.")
+          print(response)
+          PY
+
