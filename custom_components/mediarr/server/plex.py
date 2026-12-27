@@ -109,8 +109,9 @@ def _resolve_connection_config(hass, config: dict[str, Any]) -> dict[str, Any] |
             hass,
             str(config.get("plex_entry_id") or "").strip() or None,
         )
-        if resolved:
-            return resolved
+        # An explicit HA Plex selection is an identity constraint. Do not
+        # silently reuse legacy manual credentials when that entry disappears.
+        return resolved
 
     manual_url = _normalize_base_url(config.get(CONF_URL) or "")
     manual_token = str(config.get(CONF_TOKEN) or "").strip()
