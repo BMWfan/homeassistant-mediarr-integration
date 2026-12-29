@@ -1256,6 +1256,13 @@ class MediarrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             "url": str(connection["uri"]),
             "token": str(self._plex_auth_token),
             "verify_ssl": str(connection["uri"]).startswith("https://"),
+            "connections": [
+                {key: value for key, value in candidate.items()
+                 if key in {"uri", "local", "relay", "is_plex_direct", "address_uri", "verify_ssl"}}
+                for candidate in server_resource.get("connections", [])
+                if isinstance(candidate, dict) and candidate.get("uri")
+            ],
+            "server_identity": str(server_resource.get("client_identifier") or ""),
             TMDB_KEY_FIELD: tmdb_api_key,
             "max_items": pending.get("max_items", DEFAULT_MAX_ITEMS),
             "language": pending.get("language", "en"),
@@ -2107,6 +2114,13 @@ class MediarrOptionsFlow(config_entries.OptionsFlow):
             "url": str(connection["uri"]),
             "token": str(self._plex_auth_token),
             "verify_ssl": str(connection["uri"]).startswith("https://"),
+            "connections": [
+                {key: value for key, value in candidate.items()
+                 if key in {"uri", "local", "relay", "is_plex_direct", "address_uri", "verify_ssl"}}
+                for candidate in server_resource.get("connections", [])
+                if isinstance(candidate, dict) and candidate.get("uri")
+            ],
+            "server_identity": str(server_resource.get("client_identifier") or ""),
             TMDB_KEY_FIELD: pending.get(TMDB_KEY_FIELD),
             "max_items": pending.get("max_items", DEFAULT_MAX_ITEMS),
             "language": pending.get("language", "en"),

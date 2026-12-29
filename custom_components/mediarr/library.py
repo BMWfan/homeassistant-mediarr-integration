@@ -10,7 +10,7 @@ from contextvars import ContextVar
 from datetime import timedelta
 import re
 import time
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import aiohttp
 from aiohttp import web
@@ -20,7 +20,7 @@ from homeassistant.components.http.auth import async_sign_path
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .media_details import DOMAIN, MediaDetailsError, public_details, ws_schema
-from .server.plex import _resolve_connection_config
+from .server.plex import PlexRouteClient, _resolve_connection_config
 from .snapshot_cache import SnapshotCache, source_scope, MAX_STALE_SECONDS
 from .series_progress import section_episode_progress, episode_progress
 
@@ -61,6 +61,9 @@ def configured_sources(hass):
                     "verify_ssl": section.get("verify_ssl", True),
                 }
             )
+            if name == "plex":
+                sources[-1]["connections"] = section.get("connections") or []
+                sources[-1]["server_identity"] = section.get("server_identity") or ""
     return sources
 
 
@@ -217,6 +220,20 @@ class LibraryClient:
         return data
 
     async def _get_uncached(self, source, path, **params):
+        if source["provider"] == "plex" and (source.get("connections") or source.get("server_identity")):
+            route_client = PlexRouteClient(self.session, source["token"], source)
+            try:
+                value, _route = await route_client.fetch(path + ("?" + urlencode(params) if params else ""))
+                data = value
+                if not isinstance(data, dict) or not isinstance(data.get("MediaContainer"), dict):
+                    raise MediaDetailsError("library_incomplete", "Plex returned an invalid library response.")
+                return data
+            except MediaDetailsError:
+                raise
+            except (aiohttp.ClientError, RuntimeError, TimeoutError, ValueError):
+                raise MediaDetailsError(
+                    "library_unavailable", "A configured media source could not be reached."
+                ) from None
         headers = {
             "Accept": "application/json",
             ("X-Plex-Token" if source["provider"] == "plex" else "X-Api-Key"): source[
@@ -522,31 +539,21 @@ class LibraryImageView(HomeAssistantView):
             client.image_cache.move_to_end(key)
             return image_response(cached[1], cached[2], cached[3])
         try:
-            async with async_get_clientsession(hass).get(
-                source["url"] + f"/library/metadata/{rating_key}/{image_type}",
-                headers={"X-Plex-Token": source["token"]},
-                allow_redirects=False,
-                ssl=None if source.get("verify_ssl", True) else False,
-                timeout=aiohttp.ClientTimeout(total=12),
-            ) as response:
-                if response.status != 200 or not response.content_type.startswith(
-                    "image/"
-                ):
-                    raise web.HTTPNotFound(headers={"Cache-Control": "no-store"})
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > 5 * 1024 * 1024:
-                        raise web.HTTPRequestEntityTooLarge(
-                            max_size=5 * 1024 * 1024, actual_size=len(body)
-                        )
-                body = bytes(body)
-                etag = '"' + hashlib.sha256(body).hexdigest() + '"'
-                client.image_cache[key] = (time.monotonic(), body, response.content_type, etag)
-                while len(client.image_cache) > 256 or sum(len(row[1]) for row in client.image_cache.values()) > 32 * 1024 * 1024:
-                    client.image_cache.popitem(last=False)
-                return image_response(body, response.content_type, etag)
-        except (aiohttp.ClientError, TimeoutError):
+            route_client = PlexRouteClient(async_get_clientsession(hass), source["token"], source)
+            body, _route = await route_client.fetch(
+                f"/library/metadata/{rating_key}/{image_type}", accept="image/*", kind="bytes"
+            )
+            content_type = route_client.last_content_type
+            if not content_type.startswith("image/"):
+                raise web.HTTPNotFound(headers={"Cache-Control": "no-store"})
+            if len(body) > 5 * 1024 * 1024:
+                raise web.HTTPRequestEntityTooLarge(max_size=5 * 1024 * 1024, actual_size=len(body))
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+            client.image_cache[key] = (time.monotonic(), body, content_type, etag)
+            while len(client.image_cache) > 256 or sum(len(row[1]) for row in client.image_cache.values()) > 32 * 1024 * 1024:
+                client.image_cache.popitem(last=False)
+            return image_response(body, content_type, etag)
+        except (aiohttp.ClientError, RuntimeError, TimeoutError, ValueError):
             raise web.HTTPBadGateway(headers={"Cache-Control": "no-store"}) from None
 
 
