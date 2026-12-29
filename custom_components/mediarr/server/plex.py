@@ -119,6 +119,8 @@ def _build_candidate_urls(base_url: str, verify_ssl: bool) -> list[tuple[str, bo
 
     def _add(url: str, ssl_flag: bool) -> None:
         normalized = _normalize_base_url(url)
+        if not normalized:
+            return
         item = (normalized, bool(ssl_flag))
         if item not in candidates:
             candidates.append(item)

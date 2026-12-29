@@ -54,6 +54,21 @@ class PlexRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(routes[0]["url"], "https://direct.invalid/library")
         self.assertNotIn("synthetic-token", str(routes))
 
+    def test_explicit_connections_do_not_add_an_empty_route(self):
+        routes = _plex_routes(
+            {
+                "connections": [
+                    {"uri": "https://direct.invalid", "is_plex_direct": True},
+                    {"uri": "https://relay.invalid", "relay": True},
+                ]
+            }
+        )
+
+        self.assertEqual(
+            [route["url"] for route in routes],
+            ["https://direct.invalid", "https://relay.invalid"],
+        )
+
     async def test_failover_then_higher_priority_recovery(self):
         session = Session()
         client = PlexRouteClient(
@@ -106,7 +121,13 @@ class PlexRouteTests(unittest.IsolatedAsyncioTestCase):
         )
         await client.fetch("/library/sections")
         self.assertFalse(any(url.startswith("http://wrong.invalid") and not url.endswith("/identity") for url, _ in session.calls))
-        self.assertTrue(any("X-Plex-Token" in kwargs for url, kwargs in session.calls if url.endswith("/library/sections")))
+        self.assertTrue(
+            any(
+                "X-Plex-Token" in kwargs.get("headers", {})
+                for url, kwargs in session.calls
+                if url.endswith("/library/sections")
+            )
+        )
 
     async def test_direct_request_failure_falls_back_to_relay_without_redirects(self):
         session = Session()
