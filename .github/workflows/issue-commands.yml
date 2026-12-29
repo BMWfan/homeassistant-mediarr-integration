@@ -18,13 +18,16 @@ jobs:
       github.actor_id == '5577540' && github.actor == 'BMWfan' &&
       github.triggering_actor == 'BMWfan' && github.run_attempt == '1' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-      (github.ref == 'refs/heads/main' && github.event.issue.user.id == 5577540 &&
-      !github.event.issue.pull_request &&
+      (github.ref == 'refs/heads/main' && (github.event.issue.user.id == 5577540 ||
+      (github.event.issue.pull_request && github.event.issue.user.id == 41898282)) &&
       ((github.event_name == 'issues' && !github.event.issue.performed_via_github_app && (startsWith(github.event.issue.title, '/codex') || startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '/claude') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '/codex') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '/claude') || startsWith(github.event.issue.body, '@claude'))) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
       !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '/codex') || startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '/claude') || startsWith(github.event.comment.body, '@claude'))))))
+    # This job only runs the script below, never code from the repository or agent.
     permissions:
+      contents: write
       issues: write
+      pull-requests: write
     runs-on: [issue-actions]
     timeout-minutes: 22
     steps:
@@ -42,6 +45,7 @@ jobs:
           import http.client
           import json
           import os
+          import re
           import socket
 
           keys = ("GITHUB_REPOSITORY_ID", "GITHUB_RUN_ID", "ISSUE_NUMBER", "REQUEST_ID")
@@ -51,7 +55,7 @@ jobs:
           def publish(message, previous):
               if issue <= 0 or os.environ["GITHUB_EVENT_NAME"] not in ("issues", "issue_comment"):
                   raise ValueError("Unexpected status event")
-              if type(message) is not str or not 1 <= len(message) <= 6000:
+              if type(message) is not str or not 1 <= len(message) <= 20000:
                   raise ValueError("Invalid status")
               path = f"/repos/{os.environ['GITHUB_REPOSITORY']}/issues/"
               path += f"comments/{previous}" if previous else f"{issue}/comments"
@@ -75,6 +79,45 @@ jobs:
                   return comment["id"]
               finally:
                   conn.close()
+
+          def call(method, path, body):
+              conn = http.client.HTTPSConnection("api.github.com", timeout=30)
+              try:
+                  conn.request(method, f"/repos/{os.environ['GITHUB_REPOSITORY']}{path}",
+                               body=json.dumps(body), headers={
+                                   "Authorization": "Bearer " + os.environ["STATUS_TOKEN"],
+                                   "Content-Type": "application/json",
+                                   "User-Agent": "local-issue-status",
+                               })
+                  response = conn.getresponse()
+                  data = response.read()
+                  if response.status not in (200, 201):
+                      raise RuntimeError(f"GitHub {method} {path.split('/')[1]} HTTP {response.status}")
+                  return json.loads(data)
+              finally:
+                  conn.close()
+
+          def file_change(event):
+              # Use the job token, so the pull request belongs to the bot and its
+              # workflows wait for the owner's approval.
+              branch = event["branch"]
+              if not re.fullmatch(r"(?:feature/)?(?:codex|claude)[/-]issue-\d+(?:-\d+)?", branch):
+                  raise ValueError("Unexpected branch")
+              tree = call("POST", "/git/trees", {"base_tree": event["tree"], "tree": event["changes"]})
+              commit = call("POST", "/git/commits", {
+                  "message": f"{event['title']}\n\nRefs #{issue}", "tree": tree["sha"], "parents": [event["sha"]]})
+              if event["pull"]:
+                  call("PATCH", f"/git/refs/heads/{branch}", {"sha": commit["sha"], "force": False})
+                  return f"published {event['pull']}\n"
+              call("POST", "/git/refs", {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+              try:
+                  pull = call("POST", "/pulls", {
+                      "title": event["title"], "head": branch, "base": event["base"],
+                      "body": event["body"], "draft": True})
+              except RuntimeError as error:
+                  print(error)
+                  return "branch\n"
+              return f"published {int(pull['number'])}\n"
 
           def acknowledge():
               # Show that the command was picked up. A missing reaction must not stop it.
@@ -100,14 +143,22 @@ jobs:
           with socket.socket(socket.AF_UNIX) as client:
               client.settimeout(1200)
               client.connect("/opt/gh-issue-actions/request.sock")
-              client.sendall(b"status-v2 " + json.dumps(request).encode() + b"\n")
+              client.sendall(b"status-v3 " + json.dumps(request).encode() + b"\n")
               stream = client.makefile("rb")
               previous = None
-              for _ in range(3):
-                  response = stream.readline(32768).decode().strip()
+              for _ in range(4):
+                  response = stream.readline(2000000).decode().strip()
                   if response in {"preflight-ok", "review-ready", "ignored", "blocked"}:
                       break
                   event = json.loads(response)
+                  if event["phase"] == "publish":
+                      try:
+                          reply = file_change(event)
+                      except (OSError, KeyError, ValueError, RuntimeError, http.client.HTTPException) as error:
+                          print(f"Change not filed: {error}")
+                          reply = "failed\n"
+                      client.sendall(reply.encode())
+                      continue
                   if event["phase"] not in ("start", "finish"):
                       raise ValueError("Unexpected status phase")
                   first_start = event["phase"] == "start" and previous is None
