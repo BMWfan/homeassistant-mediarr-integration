@@ -9,7 +9,7 @@ import aiofiles
 from typing import Any
 from pathlib import Path
 from datetime import datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunsplit
 from time import monotonic
 from homeassistant.const import CONF_TOKEN, CONF_URL
 import homeassistant.helpers.config_validation as cv
@@ -27,7 +27,11 @@ def _normalize_base_url(url: str) -> str:
         return value
     if not value.startswith(("http://", "https://")):
         value = f"http://{value}"
-    return value.rstrip("/")
+    parsed = urlparse(value)
+    # Query strings and fragments are never part of a Plex base route.  In
+    # particular, this prevents credentials copied into an endpoint URL from
+    # being sent or exposed as request URL data.
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", ""))
 
 
 def _resolve_ha_plex_connection(hass, entry_id: str | None = None) -> dict[str, Any] | None:
@@ -665,8 +669,6 @@ class PlexMediarrSensor(TMDBMediaSensor):
             base_url = _normalize_base_url(raw_base_url)
             token = resolved_connection["token"]
             verify_ssl = bool(resolved_connection.get("verify_ssl", True))
-            candidate_urls = _build_candidate_urls(base_url, verify_ssl)
-
             if raw_base_url and "://" not in raw_base_url:
                 _LOGGER.warning(
                     "Plex URL missing scheme, assuming http://%s",

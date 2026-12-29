@@ -2,7 +2,7 @@
 
 import unittest
 
-from custom_components.mediarr.server.plex import PlexRouteClient
+from custom_components.mediarr.server.plex import PlexRouteClient, _plex_routes
 
 
 class Response:
@@ -43,6 +43,17 @@ class Session:
 
 
 class PlexRouteTests(unittest.IsolatedAsyncioTestCase):
+    def test_route_urls_drop_query_and_fragment_credentials(self):
+        routes = _plex_routes(
+            {
+                "url": "https://direct.invalid/library?X-Plex-Token=synthetic-token#secret",
+                "server_identity": "server-fixture",
+            }
+        )
+
+        self.assertEqual(routes[0]["url"], "https://direct.invalid/library")
+        self.assertNotIn("synthetic-token", str(routes))
+
     async def test_failover_then_higher_priority_recovery(self):
         session = Session()
         client = PlexRouteClient(
