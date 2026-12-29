@@ -18,8 +18,8 @@ jobs:
       github.actor_id == '5577540' && github.actor == 'BMWfan' &&
       github.triggering_actor == 'BMWfan' && github.run_attempt == '1' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch' ||
-      (github.ref == 'refs/heads/main' && github.event.issue.user.id == 5577540 &&
-      !github.event.issue.pull_request &&
+      (github.ref == 'refs/heads/main' && (github.event.issue.user.id == 5577540 ||
+      (github.event.issue.pull_request && github.event.issue.user.id == 41898282)) &&
       ((github.event_name == 'issues' && !github.event.issue.performed_via_github_app && (startsWith(github.event.issue.title, '/codex') || startsWith(github.event.issue.title, '@codex') || startsWith(github.event.issue.title, '/claude') || startsWith(github.event.issue.title, '@claude') || startsWith(github.event.issue.body, '/codex') || startsWith(github.event.issue.body, '@codex') || startsWith(github.event.issue.body, '/claude') || startsWith(github.event.issue.body, '@claude'))) ||
       (github.event_name == 'issue_comment' && github.event.comment.user.id == 5577540 &&
       !github.event.comment.performed_via_github_app && (startsWith(github.event.comment.body, '/codex') || startsWith(github.event.comment.body, '@codex') || startsWith(github.event.comment.body, '/claude') || startsWith(github.event.comment.body, '@claude'))))))
@@ -101,7 +101,7 @@ jobs:
               # Use the job token, so the pull request belongs to the bot and its
               # workflows wait for the owner's approval.
               branch = event["branch"]
-              if not re.fullmatch(rf"(?:feature/)?(?:codex|claude)[/-]issue-{issue}(?:-\d+)?", branch):
+              if not re.fullmatch(r"(?:feature/)?(?:codex|claude)[/-]issue-\d+(?:-\d+)?", branch):
                   raise ValueError("Unexpected branch")
               tree = call("POST", "/git/trees", {"base_tree": event["tree"], "tree": event["changes"]})
               commit = call("POST", "/git/commits", {
