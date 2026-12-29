@@ -96,3 +96,44 @@ class PlexRouteTests(unittest.IsolatedAsyncioTestCase):
         await client.fetch("/library/sections")
         self.assertFalse(any(url.startswith("http://wrong.invalid") and not url.endswith("/identity") for url, _ in session.calls))
         self.assertTrue(any("X-Plex-Token" in kwargs for url, kwargs in session.calls if url.endswith("/library/sections")))
+
+    async def test_direct_request_failure_falls_back_to_relay_without_redirects(self):
+        session = Session()
+
+        def get(url, **kwargs):
+            session.calls.append((url, kwargs))
+            if url.endswith("/identity"):
+                return Response(200, {"MediaContainer": {"machineIdentifier": "server-fixture"}})
+            if url.startswith("https://direct.invalid"):
+                return Response(503)
+            if url.startswith("https://relay.invalid"):
+                return Response(200, {"MediaContainer": {"Directory": []}})
+            return Response(503)
+
+        session.get = get
+        client = PlexRouteClient(
+            session,
+            "synthetic-token",
+            {
+                "server_identity": "server-fixture",
+                "connections": [
+                    {"uri": "https://direct.invalid", "is_plex_direct": True},
+                    {"uri": "https://relay.invalid", "relay": True},
+                ],
+            },
+        )
+
+        value, route = await client.fetch("/library/sections")
+
+        self.assertEqual(route["url"], "https://relay.invalid")
+        self.assertEqual(value["MediaContainer"], {"Directory": []})
+        request_calls = [
+            (url, kwargs)
+            for url, kwargs in session.calls
+            if url.endswith("/library/sections")
+        ]
+        self.assertEqual([url for url, _ in request_calls], [
+            "https://direct.invalid/library/sections",
+            "https://relay.invalid/library/sections",
+        ])
+        self.assertTrue(all(kwargs["allow_redirects"] is False for _, kwargs in session.calls))
