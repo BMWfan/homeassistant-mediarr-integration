@@ -17,9 +17,9 @@ fi
 
 # Owner-approved revision; the RC version alone does not establish identity.
 set +x
-framework_commit_sha256=5e234c6fc2db536464be2a1c19984efc4d868bcfb7b3d08782370b465eb0478b
-framework_version=0.3.0rc2
-guidance_sha256=587523d95415bc7d55ac9e392eed5c67e69aa66d0a76c894307a0a63d910e2da
+framework_commit_sha256=18cf1c8f7828cafb540f202af45f384242b55783d4b1cbbd53f8e2cf1d7c3907
+framework_version=0.3.0rc4
+guidance_sha256=23e6a1544de79e7b025277ad12a0ade4bbbdfa9f25f7dc97b72b8d41fb24ed01
 python_version=3.14.8
 : "${FRAMEWORK_GIT_URL:?Set FRAMEWORK_GIT_URL to the approved HTTPS or local Git URL}"
 case "$FRAMEWORK_GIT_URL" in
