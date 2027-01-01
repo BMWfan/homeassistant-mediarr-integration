@@ -185,13 +185,10 @@ mediarr:
 ## Installation
 
 ### HACS Installation
-1. Open HACS
-2. Go to "Integrations"
-3. Click the three dots menu and select "Custom repositories"
-4. Add `https://github.com/BMWfan/homeassistant-mediarr-integration` and select "Integration" as the category
-5. Click "Add"
-6. Find and install "Mediarr" from HACS
-7. Restart Home Assistant
+1. Open **HACS → ⋮ → Custom repositories**.
+2. Add `https://github.com/BMWfan/homeassistant-mediarr-integration` as **Integration**.
+3. Find **Mediarr** in HACS and download it.
+4. Restart Home Assistant.
 
 Note: this repository is currently intended to be added as a `Custom repository`. It is not part of the default HACS catalog, so it will not appear in the normal HACS search until you add the repository URL manually.
 
