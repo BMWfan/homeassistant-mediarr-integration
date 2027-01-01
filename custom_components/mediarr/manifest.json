@@ -1,8 +1,8 @@
 {
   "domain": "mediarr",
   "name": "Mediarr",
-  "documentation": "https://github.com/BMWfan/mediarr_sensor",
-  "issue_tracker": "https://github.com/BMWfan/mediarr_sensor/issues",
+  "documentation": "https://github.com/BMWfan/homeassistant-mediarr-integration",
+  "issue_tracker": "https://github.com/BMWfan/homeassistant-mediarr-integration/issues",
   "config_flow": true,
   "integration_type": "hub",
   "dependencies": [],
