@@ -1,22 +1,58 @@
 """Plex integration for Mediarr using TMDB images."""
+import hashlib
 import logging
 import xml.etree.ElementTree as ET
 import aiohttp
 import re
 import async_timeout
 import voluptuous as vol
-import aiofiles
+from tempfile import NamedTemporaryFile
 from typing import Any
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import urlparse
 from homeassistant.const import CONF_TOKEN, CONF_URL
 import homeassistant.helpers.config_validation as cv
+from ..artwork_policy import MAX_IMAGE, SIZES, resize
 from ..common.const import CONF_MAX_ITEMS, DEFAULT_MAX_ITEMS
 from ..common.tmdb_sensor import TMDBMediaSensor
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _image_filename(base_url, item_id, image_type, source):
+    """Use the same raw thumb/art revision as library.plex_item."""
+    server = hashlib.sha256(("scaled-v1:" + base_url).encode()).hexdigest()[:16]
+    revision = hashlib.sha256(source.encode()).hexdigest()[:16]
+    return f"plex_{server}_{item_id}_{image_type}_{revision}.jpg"
+
+
+def _store_image(path, content):
+    """Publish only complete downloads to the local image cache."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.close()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def _scaled_file(path, previous, kind, body=None):
+    if path.is_file():
+        return True
+    if body is None:
+        if previous.is_symlink() or not previous.is_file() or previous.stat().st_size > MAX_IMAGE:
+            return False
+        body = previous.read_bytes()
+    scaled = resize(body, kind)
+    if not scaled:
+        return False
+    _store_image(path, scaled)
+    return True
 
 
 def _normalize_base_url(url: str) -> str:
@@ -154,7 +190,7 @@ class PlexMediarrSensor(TMDBMediaSensor):
         self._state = 0
         self._attributes = {'data': []}
         self._available = True
-        self._current_item_ids = set()  # For tracking current items
+        self._current_images = set()
 
     @property
     def name(self):
@@ -246,63 +282,89 @@ class PlexMediarrSensor(TMDBMediaSensor):
         except Exception as err:
             _LOGGER.error("Error fetching recently added: %s", err)
             return None
-    async def _download_and_cache_image(self, url, item_id, image_type):
-        """Download and cache an image from Plex."""
-        file_name = f"plex_{item_id}_{image_type}.jpg"
-        cache_dir = Path(self.hass.config.path("www/mediarr/cache"))
-        cached_path = cache_dir / file_name
 
-        if await self.hass.async_add_executor_job(cached_path.exists):
-            return f"/local/mediarr/cache/{file_name}"
+    async def _download_and_cache_image(self, source, item_id, image_type):
+        """Cache Plex images by server and revision, independently of access headers."""
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", item_id):
+            return None
+        url = self._base_url + source if source.startswith("/") else source
+        parsed = urlparse(url)
+        base = urlparse(self._base_url)
+        if (parsed.scheme, parsed.netloc) != (base.scheme, base.netloc):
+            return None
 
+        file_name = _image_filename(self._base_url, item_id, image_type, source)
+        cached_path = Path(self.hass.config.path("www/mediarr/cache")) / file_name
+        self._current_images.add(file_name)
+        local_url = f"/local/mediarr/cache/{file_name}"
+        legacy = hashlib.sha256(self._base_url.encode()).hexdigest()[:16]
+        previous = cached_path.with_name("plex_" + legacy + "_" + file_name.split("_", 2)[2])
+        kind = "thumb" if image_type == "poster" else "art"
         try:
-            headers = {"X-Plex-Token": self._token}
-
+            if await self.hass.async_add_executor_job(_scaled_file, cached_path, previous, kind):
+                return local_url
+            width, height = SIZES[kind]
+            # Never send arbitrary XML URLs to the Plex transcoder.
+            choices = [(url, None)]
+            if re.fullmatch(r"/library/metadata/[0-9]+/(?:thumb|art)(?:/[0-9]+)?", parsed.path):
+                choices.append((self._base_url + "/photo/:/transcode", {
+                    "url": parsed.path, "width": width, "height": height,
+                    "minSize": 0, "upscale": 0,
+                }))
             async with async_timeout.timeout(10):
-                async with self._session.get(
-                    url,
-                    headers=headers,
-                    ssl=self._verify_ssl,
-                ) as response:
-                    if response.status == 200:
-                        await self.hass.async_add_executor_job(
-                            lambda: cache_dir.mkdir(parents=True, exist_ok=True)
-                        )
-
-                        content = await response.read()
-
-                        async with aiofiles.open(cached_path, 'wb') as f:
-                            await f.write(content)
-
-                        _LOGGER.debug("Successfully cached image for %s: %s", item_id, image_type)
-                        return f"/local/mediarr/cache/{file_name}"
-                    else:
-                        _LOGGER.warning("Failed to download image %s for %s: %s", image_type, item_id, response.status)
-            return None
+                for route, params in choices:
+                    async with self._session.get(
+                        route, params=params,
+                        headers={"X-Plex-Token": self._token},
+                        allow_redirects=False, ssl=self._verify_ssl,
+                    ) as response:
+                        if response.status == 413:
+                            continue
+                        if response.status != 200 or not response.content_type.startswith("image/"):
+                            break
+                        if (response.content_length or 0) > MAX_IMAGE:
+                            continue
+                        content = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            if len(content) + len(chunk) > MAX_IMAGE:
+                                break
+                            content.extend(chunk)
+                        else:
+                            if await self.hass.async_add_executor_job(
+                                _scaled_file, cached_path, previous, kind, bytes(content)
+                            ):
+                                return local_url
         except Exception as err:
-            _LOGGER.error("Error caching image %s for %s: %s", image_type, item_id, err)
-            return None
+            _LOGGER.warning("Plex %s download failed for %s (%s)", image_type, item_id, type(err).__name__)
+        # Keep a matching working file during an unsuccessful migration.
+        if await self.hass.async_add_executor_job(
+            lambda: not previous.is_symlink() and previous.is_file()
+        ):
+            self._current_images.add(previous.name)
+            return f"/local/mediarr/cache/{previous.name}"
+        return None
 
-    async def _clean_unused_images(self, current_ids):
-        """Clean up cached images that aren't in the current item list."""
+    async def _clean_unused_images(self, current_images):
+        """Retire old versions for this server and unversioned legacy files."""
+        cache_dir = Path(self.hass.config.path("www/mediarr/cache"))
+        server = hashlib.sha256(self._base_url.encode()).hexdigest()[:16]
+        scaled = hashlib.sha256(("scaled-v1:" + self._base_url).encode()).hexdigest()[:16]
+        owned = re.compile(
+            rf"plex_(?:(?:{server}|{scaled})_[0-9]+_(?:poster|backdrop)_[0-9a-f]{{16}}|[0-9]+_(?:poster|backdrop))\.jpg"
+        )
+
+        def _do_cleanup():
+            for image_file in cache_dir.glob("plex_*.jpg"):
+                if image_file.name not in current_images and owned.fullmatch(image_file.name):
+                    try:
+                        image_file.unlink(missing_ok=True)
+                    except OSError:
+                        _LOGGER.warning("Could not remove unused Plex image")
+
         try:
-            cache_dir = Path(self.hass.config.path("www/mediarr/cache"))
-            if not await self.hass.async_add_executor_job(cache_dir.exists):
-                return
-
-            def _do_cleanup():
-                for image_file in cache_dir.glob("plex_*.jpg"):
-                    item_id = image_file.stem.split('_')[1]
-                    if item_id not in current_ids:
-                        try:
-                            image_file.unlink()
-                            _LOGGER.debug("Removed unused image: %s", image_file.name)
-                        except Exception as err:
-                            _LOGGER.error("Error removing image %s: %s", image_file.name, err)
-
             await self.hass.async_add_executor_job(_do_cleanup)
-        except Exception as err:
-            _LOGGER.error("Error cleaning cached images: %s", err)
+        except OSError:
+            _LOGGER.warning("Could not enumerate cached Plex images")
 
     async def _get_plex_images(self, item, item_id, is_show=False):
         """Get and cache images from Plex."""
@@ -316,21 +378,10 @@ class PlexMediarrSensor(TMDBMediaSensor):
             
             poster_url = backdrop_url = main_backdrop_url = None
             
-            # Ensure full URL works with both HTTP and HTTPS
-            def _ensure_full_url(partial_url):
-                if partial_url:
-                    if not partial_url.startswith(('http://', 'https://')):
-                        return f"{self._base_url}{partial_url}?X-Plex-Token={self._token}"
-                    return f"{partial_url}?X-Plex-Token={self._token}"
-                return None
-            
             if thumb:
-                full_thumb_url = _ensure_full_url(thumb)
-                poster_url = await self._download_and_cache_image(full_thumb_url, item_id, "poster")
-            
+                poster_url = await self._download_and_cache_image(thumb, item_id, "poster")
             if art:
-                full_art_url = _ensure_full_url(art)
-                backdrop_url = await self._download_and_cache_image(full_art_url, item_id, "backdrop")
+                backdrop_url = await self._download_and_cache_image(art, item_id, "backdrop")
                 main_backdrop_url = backdrop_url
             
             return poster_url, backdrop_url, main_backdrop_url
@@ -352,11 +403,6 @@ class PlexMediarrSensor(TMDBMediaSensor):
             if item.get('type') in ('movie', 'episode') and re.fullmatch(r'[1-9][0-9]{0,18}', key):
                 identity = {'plex_id': key, 'media_type': 'tv' if is_episode else 'movie'}
 
-            # Keep track of item IDs for cache cleaning
-            if item_id:
-                self._current_item_ids.add(item_id)
-                
-            # Default empty images to None for cleaner handling
             poster_url = backdrop_url = main_backdrop_url = None
             
             if is_episode:
@@ -478,7 +524,8 @@ class PlexMediarrSensor(TMDBMediaSensor):
             recently_added = []
             card_json = []
             show_episodes = {}
-            self._current_item_ids = set()
+            self._current_images = set()
+            complete = bool(self._sections)
             for section_id in self._sections:
                 try:
                     data = await self._fetch_recently_added(section_id)
@@ -502,8 +549,10 @@ class PlexMediarrSensor(TMDBMediaSensor):
                                             show_episodes[show_title]['number'] = processed_item['number']
                                 else:
                                     recently_added.append(processed_item)
-
+                    else:
+                        complete = False
                 except Exception as section_err:
+                    complete = False
                     _LOGGER.error("Error updating section %s: %s", section_id, section_err)
 
             # Process grouped shows
@@ -531,7 +580,8 @@ class PlexMediarrSensor(TMDBMediaSensor):
             self._state = len(recently_added)
             self._attributes = {'data': card_json}
             self._available = True
-            await self._clean_unused_images(self._current_item_ids)
+            if complete:
+                await self._clean_unused_images(self._current_images)
         except Exception as err:
             _LOGGER.error("Error updating Plex sensor: %s", err)
             self._state = 0
