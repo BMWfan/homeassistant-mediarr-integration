@@ -188,14 +188,14 @@ mediarr:
 1. Open HACS
 2. Go to "Integrations"
 3. Click the three dots menu and select "Custom repositories"
-4. Add this repository URL and select "Integration" as the category
+4. Add `https://github.com/BMWfan/homeassistant-mediarr-integration` and select "Integration" as the category
 5. Click "Add"
 6. Find and install "Mediarr" from HACS
 7. Restart Home Assistant
 
 Note: this repository is currently intended to be added as a `Custom repository`. It is not part of the default HACS catalog, so it will not appear in the normal HACS search until you add the repository URL manually.
 
-This integration is YAML-based. After installing it with HACS, configure `mediarr:` and/or the `sensor:` platform in `configuration.yaml`; it does not show up through Home Assistant's "Add integration" flow.
+For a new installation, open **Settings → Devices & services → Add integration** after restarting and select **Mediarr**.
 
 
 ### Manual Installation
@@ -332,7 +332,7 @@ Common Genre IDs to Exclude
 35: Comedy (if you want to filter out comedy)
 99: Documentary (if you prefer scripted content)
   
-### Step 3: if you want a front-end, install Mediarr-card from https://github.com/Vansmak/mediarr-card
+### Step 3: if you want a front-end, install [Mediarr Card](https://github.com/BMWfan/homeassistant-mediarr-card) as a HACS dashboard repository
 Add the Card
 
 ## Getting API Keys
